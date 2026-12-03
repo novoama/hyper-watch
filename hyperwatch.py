@@ -1212,25 +1212,18 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
 
 
 def check_health(state, ok, tried, now, tz):
-    """One heads-up if searches keep failing, one all-clear when they recover."""
+    """Keep track of runs where Google withheld most results. No email: you asked not to get
+    trouble or all-clear notes, since Google turns GitHub's servers away on and off and the
+    watch recovers by itself. The streak still shows in the run log and in the saved memory."""
     health = state.setdefault("health", {})
     if tried and ok < 0.5 * tried:
         health["bad_runs"] = health.get("bad_runs", 0) + 1
         health.setdefault("bad_since", iso(now))
-        if health["bad_runs"] >= 3 and not health.get("told"):
-            since = parse_iso(health["bad_since"]) or now
-            if tell(*plain_email(
-                    "⚠️ Hyper Watch is having trouble reaching Google Flights",
-                    [f"The last {health['bad_runs']} checks got few or no prices back (since "
-                     f"{local_str(since, tz)}). Google may be turning away GitHub's servers for now. "
-                     f"The watch keeps trying on every run, and you'll get one more note when prices "
-                     f"are coming through again.",
-                     "If this goes on for a day, ask Claude to take a look."])):
-                health["told"] = True
+        print(f"Few prices came back ({health['bad_runs']} check(s) in a row since "
+              f"{local_str(parse_iso(health['bad_since']) or now, tz)}). No email is sent for this.")
     elif tried:
-        if health.get("told"):
-            tell(*plain_email("✅ Hyper Watch is getting prices again",
-                              ["Searches are coming back normally again. Nothing for you to do."]))
+        if health.get("bad_runs"):
+            print("Prices are coming back again.")
         state["health"] = {}
 
 

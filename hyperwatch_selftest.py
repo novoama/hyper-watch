@@ -275,18 +275,18 @@ def main():
     code, sent = box3.run(at(11, 17, 2))
     check("a fare bouncing back to its old price is not a steal", not sent, str([s[0] for s in sent]))
 
-    # 9. Google trouble: one heads-up after 3 bad runs, one all-clear after
+    # 9. Google trouble: no emails either way (Mark asked to cut them), the run still exits cleanly
     box4 = Sandbox()
     box4.run(at(11, 16, 21))
     box4.google.fail_all = True
     notes = []
     for i in range(5):
         notes += box4.run(at(11, 16, 22 + i))[1]
-    check("five failed runs in a row send one heads-up, and the run still exits cleanly",
-          len(notes) == 1 and "having trouble" in notes[0][0], str([n[0] for n in notes]))
+    check("five failed runs in a row send no email, and the run still exits cleanly",
+          not notes, str([n[0] for n in notes]))
     box4.google.fail_all = False
     code, sent = box4.run(at(11, 17, 4))
-    check("recovery sends one all-clear", len(sent) == 1 and "getting prices again" in sent[0][0])
+    check("recovery sends no all-clear either", not sent, str([s[0] for s in sent]))
     box4.google.fail_first = {("out", date(2026, 12, 5)), ("back", date(2026, 12, 9))}
     box4.google.calls.clear()
     code, sent = box4.run(at(11, 17, 6))
