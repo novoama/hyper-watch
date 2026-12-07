@@ -18,9 +18,9 @@ monthly_run_cap = 0
 #  steal_one_way             alert when a one-way OUT is this price or less
 #  steal_round_trip          alert when out + back (two one-ways) is this or less
 #  under_60_day_low_percent  also alert when a day is this % under the lowest
-#                            price Google recorded for that day in the past 60 days
+#                            price Google recorded for that day in the past 60 days (0 = off)
 #  sudden_drop_percent       also alert when a day suddenly drops this % to an
-#                            unusually low price
+#                            unusually low price (0 = off)
 #  nights                    trip lengths used for the round-trip total
 #  depart_days / return_days only these weekdays, e.g. ["Thu", "Fri", "Sat"]
 #  active_from / active_until  this watch only runs between these dates
@@ -49,7 +49,10 @@ steal_round_trip = 135
 under_60_day_low_percent = 10
 sudden_drop_percent = 35
 
-# From Nov 18: weekend trips only. Out Thu/Fri/Sat, home Sun/Mon/Tue, 2 to 4 nights.
+# Since Dec 7: alerts ONLY for a round trip (out + home) of about $150. Mark's words:
+# "I only want prices in the $150 round trip area". $160 or less counts, so a $155 fare
+# isn't missed. No one-way or percent-drop alerts. Same weekend shape in every month:
+# out Thu/Fri/Sat, home Sun/Mon/Tue, 2 to 4 nights.
 [[watch]]
 name = "NYC → Puerto Rico, December weekends"
 origins = ["EWR", "JFK", "LGA"]
@@ -60,10 +63,41 @@ depart_days = ["Thu", "Fri", "Sat"]
 return_days = ["Sun", "Mon", "Tue"]
 nights = [2, 4]
 active_from = "2026-11-18"
-note = "Weekend trips only (out Thu/Fri/Sat, home Sun/Mon/Tue). Switched on Nov 18, in place of the longer-trip watch."
 max_stops = 1
 max_hours = 12
-steal_one_way = 79
 steal_round_trip = 160
-under_60_day_low_percent = 10
-sudden_drop_percent = 35
+under_60_day_low_percent = 0
+sudden_drop_percent = 0
+
+# January, before La SanSe (Fiestas de la Calle San Sebastián, Thu Jan 21 to Sun Jan 24,
+# 2027). Every trip is home by Tue Jan 19.
+[[watch]]
+name = "NYC → Puerto Rico, early January weekends"
+origins = ["EWR", "JFK", "LGA"]
+destinations = ["SJU", "BQN", "PSE"]
+depart_between = ["2027-01-01", "2027-01-17"]
+return_between = ["2027-01-03", "2027-01-19"]
+depart_days = ["Thu", "Fri", "Sat"]
+return_days = ["Sun", "Mon", "Tue"]
+nights = [2, 4]
+max_stops = 1
+max_hours = 12
+steal_round_trip = 160
+under_60_day_low_percent = 0
+sudden_drop_percent = 0
+
+# After La SanSe through February. The first trip out is Thu Jan 28.
+[[watch]]
+name = "NYC → Puerto Rico, late January and February weekends"
+origins = ["EWR", "JFK", "LGA"]
+destinations = ["SJU", "BQN", "PSE"]
+depart_between = ["2027-01-25", "2027-02-28"]
+return_between = ["2027-01-26", "2027-03-02"]
+depart_days = ["Thu", "Fri", "Sat"]
+return_days = ["Sun", "Mon", "Tue"]
+nights = [2, 4]
+max_stops = 1
+max_hours = 12
+steal_round_trip = 160
+under_60_day_low_percent = 0
+sudden_drop_percent = 0

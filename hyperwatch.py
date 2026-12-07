@@ -215,8 +215,8 @@ def load_config(path=None):
             if watch[key] is not None and not (_num(watch[key]) and watch[key] > 0):
                 raise ConfigError(f"{where} {key} should be a dollar amount like 75")
         for key in ("under_60_day_low_percent", "sudden_drop_percent"):
-            if not (_num(watch[key]) and 0 < watch[key] < 100):
-                raise ConfigError(f"{where} {key} should be between 1 and 99")
+            if not (_num(watch[key]) and 0 <= watch[key] < 100):
+                raise ConfigError(f"{where} {key} should be between 1 and 99, or 0 to turn it off")
         if not (_num(watch["max_stops"]) and watch["max_stops"] in (0, 1, 2)):
             raise ConfigError(f"{where} max_stops should be 0 (nonstop only), 1, or 2")
         if not (_num(watch["max_hours"]) and watch["max_hours"] > 0):
@@ -626,11 +626,11 @@ def find_steals(watch, memory, out_days, now, just_checked):
         if watch["steal_one_way"] and price <= watch["steal_one_way"]:
             reasons.append(f"at or under your {money(watch['steal_one_way'])} one-way steal price")
         low = base.get("low")
-        if low and price <= low * (1 - watch["under_60_day_low_percent"] / 100):
+        if watch["under_60_day_low_percent"] and low and price <= low * (1 - watch["under_60_day_low_percent"] / 100):
             reasons.append(f"{round((1 - price / low) * 100)}% under the lowest price Google recorded for this "
                            f"day in the previous {base['days']} days ({money(low)})")
         usual = recent_usual(rec, now)
-        if (usual and rec.get("new_low") and usual - price >= DROP_MIN_DOLLARS
+        if (watch["sudden_drop_percent"] and usual and rec.get("new_low") and usual - price >= DROP_MIN_DOLLARS
                 and price <= usual * (1 - watch["sudden_drop_percent"] / 100)
                 and (not base.get("p25") or price <= base["p25"])):
             reasons.append(f"dropped {round((1 - price / usual) * 100)}% in the last day or so (it had been about "
@@ -722,9 +722,12 @@ def rules_text(watch):
         lo, hi = watch["nights"]
         lines.append(f"a round trip (two one-ways, {lo:g} to {hi:g} nights) at "
                      f"{money(watch['steal_round_trip'])} or less")
-    lines.append(f"any day priced {watch['under_60_day_low_percent']:g}% or more under its own lowest price "
-                 f"of the past 60 days")
-    lines.append(f"any day that suddenly drops {watch['sudden_drop_percent']:g}% or more to an unusually low price")
+    if watch["under_60_day_low_percent"]:
+        lines.append(f"any day priced {watch['under_60_day_low_percent']:g}% or more under its own lowest price "
+                     f"of the past 60 days")
+    if watch["sudden_drop_percent"]:
+        lines.append(f"any day that suddenly drops {watch['sudden_drop_percent']:g}% or more to an unusually "
+                     f"low price")
     return lines
 
 
