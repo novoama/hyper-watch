@@ -29,6 +29,10 @@ monthly_run_cap = 0
 #  max_stops                 0 = nonstop only, 1, or 2
 #  max_hours                 skip trips longer than this door to door
 #  origins / destinations    up to 7 airports each; all are searched at once
+#  prefer_airport            round trips out of and back to this airport come first
+#  prefer_margin             a round trip using another airport only alerts if it's
+#                            at least this many dollars cheaper than the best one
+#                            from prefer_airport
 # ================================================================
 
 # Ended Nov 17 (switched to weekend trips early): any December trip of 3 to 10 nights.
@@ -66,6 +70,8 @@ active_from = "2026-11-18"
 max_stops = 1
 max_hours = 12
 steal_round_trip = 160
+prefer_airport = "EWR"     # Mark, Dec 7: "prioritize EWR, only notify me if the other nyc airports are much better deals"
+prefer_margin = 50
 under_60_day_low_percent = 0
 sudden_drop_percent = 0
 
@@ -83,6 +89,8 @@ nights = [2, 4]
 max_stops = 1
 max_hours = 12
 steal_round_trip = 160
+prefer_airport = "EWR"     # Mark, Dec 7: "prioritize EWR, only notify me if the other nyc airports are much better deals"
+prefer_margin = 50
 under_60_day_low_percent = 0
 sudden_drop_percent = 0
 
@@ -99,5 +107,7 @@ nights = [2, 4]
 max_stops = 1
 max_hours = 12
 steal_round_trip = 160
+prefer_airport = "EWR"     # Mark, Dec 7: "prioritize EWR, only notify me if the other nyc airports are much better deals"
+prefer_margin = 50
 under_60_day_low_percent = 0
 sudden_drop_percent = 0

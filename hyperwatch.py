@@ -75,6 +75,8 @@ WATCH_DEFAULTS = {
     "active_until": None,
     "summary_at": [],         # send a "where prices stand" email at these times, e.g. ["2026-11-19 18:00"]
     "note": "",               # a line of your own that goes at the top of its emails
+    "prefer_airport": None,   # e.g. "EWR": round trips from/to here come first
+    "prefer_margin": 50,      # a round trip using other airports only alerts if it's this much cheaper
 }
 WATCH_REQUIRED = ("name", "origins", "destinations", "depart_between", "return_between")
 AIRPORT_NAMES = {
@@ -228,6 +230,13 @@ def load_config(path=None):
                 watch[key] = _one_date(watch[key], f"{where} {key}")
         if watch["active_from"] and watch["active_until"] and watch["active_until"] < watch["active_from"]:
             raise ConfigError(f"{where}: active_until is before active_from")
+        if watch["prefer_airport"] is not None:
+            pref = str(watch["prefer_airport"]).strip().upper()
+            if pref not in watch["origins"]:
+                raise ConfigError(f"{where} prefer_airport should be one of its origins")
+            watch["prefer_airport"] = pref
+        if not (_num(watch["prefer_margin"]) and watch["prefer_margin"] >= 0):
+            raise ConfigError(f"{where} prefer_margin should be a dollar amount like 50")
         watch["summary_at"] = _moments(watch["summary_at"], f"{where} summary_at", settings["tz"])
         watch["note"] = str(watch["note"]).strip()
         if watch["id"] in {x["id"] for x in watches}:
@@ -375,8 +384,11 @@ def summarize(payload, watch, direction):
     nonstop = min((o for o in allowed if o["stops"] == 0), key=rank, default=None)
     end = "destination" if direction == "out" else "origin"  # the far-away end of the trip
     main = min((o for o in allowed if o[end] == watch["destinations"][0]), key=rank, default=None)
+    near = "origin" if direction == "out" else "destination"  # the home end of the trip
+    pref = (min((o for o in allowed if o[near] == watch["prefer_airport"]), key=rank, default=None)
+            if watch.get("prefer_airport") else None)
     return {"best": best, "nonstop": nonstop["price"] if nonstop else None,
-            "main": main["price"] if main else None}
+            "main": main["price"] if main else None, "pref": pref}
 
 
 def load_one(tfs, tries, fetch, deadline=None):
@@ -511,6 +523,7 @@ def remember(memory, results, now):
         rec = days.setdefault(f"{direction}|{day.isoformat()}", {})
         rec["checked"] = iso(now)
         rec["best"], rec["nonstop"], rec["main"] = summary["best"], summary["nonstop"], summary["main"]
+        rec["pref"] = summary.get("pref")
         rec["new_low"] = False
         if summary["best"]:
             price = summary["best"]["price"]
@@ -601,16 +614,17 @@ def money(p):
     return f"${p:,.0f}"
 
 
-def ways_home(watch, memory, out_day, now):
-    """Recent one-way prices home within the allowed trip lengths, cheapest first."""
+def ways_home(watch, memory, out_day, now, key="best"):
+    """Recent one-way prices home within the allowed trip lengths, cheapest first.
+    key="pref" uses only flights home to the preferred airport."""
     lo, hi = watch["nights"]
     first, last = watch["back"]
     found = []
     for n in range(int(lo), int(hi) + 1):
         day = out_day + timedelta(days=n)
         rec = memory.get("days", {}).get(f"back|{day.isoformat()}")
-        if first <= day <= last and on_days(day, watch["return_days"]) and fresh(rec, now):
-            found.append((rec["best"]["price"], day, rec["best"]))
+        if first <= day <= last and on_days(day, watch["return_days"]) and fresh(rec, now) and rec.get(key):
+            found.append((rec[key]["price"], day, rec[key]))
     return sorted(found, key=lambda x: (x[0], x[1]))
 
 
@@ -638,13 +652,34 @@ def find_steals(watch, memory, out_days, now, just_checked):
                                                  "two months" if base.get("p25") else ""))
         home = ways_home(watch, memory, day, now)
         total = price + home[0][0] if home else None
-        if total and watch["steal_round_trip"] and total <= watch["steal_round_trip"]:
+        cap, pref, rt_only = watch["steal_round_trip"], watch.get("prefer_airport"), False
+        if pref and cap:
+            # Round trips from and back to the preferred airport come first. Any other airport
+            # only counts when it beats the best preferred round trip by prefer_margin.
+            p_out, p_home = rec.get("pref"), ways_home(watch, memory, day, now, key="pref")
+            p_total = p_out["price"] + p_home[0][0] if p_out and p_home else None
+            if p_total and p_total <= cap:
+                why = (f"round trip from {place(pref)} for {money(p_total)}, at or under your "
+                       f"{money(cap)} round-trip steal price")
+                if not reasons:
+                    best, price, home, total, rt_only = p_out, p_out["price"], p_home, p_total, True
+                reasons.append(why)
+            elif total and total <= cap and (not p_total or total <= p_total - watch["prefer_margin"]):
+                reasons.append(f"round trip for {money(total)}, at or under your {money(cap)} round-trip "
+                               f"steal price, and " + (
+                                   f"{money(p_total - total)} less than the best {place(pref)} round trip "
+                                   f"({money(p_total)})" if p_total else f"no {place(pref)} round trip found"))
+                rt_only = len(reasons) == 1
+        elif total and cap and total <= cap:
             reasons.append(f"round trip for {money(total)}, at or under your "
-                           f"{money(watch['steal_round_trip'])} round-trip steal price")
+                           f"{money(cap)} round-trip steal price")
+            rt_only = len(reasons) == 1
         if reasons:
             steals.append({"day": day, "price": price, "best": best, "nonstop": rec.get("nonstop"),
                            "main": rec.get("main"), "base": base, "reasons": reasons,
-                           "home": home[:3], "total": total})
+                           "home": home[:3], "total": total, "rt_only": rt_only})
+    if steals and all(s["rt_only"] for s in steals):
+        return sorted(steals, key=lambda s: (s["total"], s["day"]))
     return sorted(steals, key=lambda s: (s["price"], s["day"]))
 
 
@@ -769,7 +804,13 @@ def steal_email(watch, steals, now, tz):
     """-> (subject, text, html) for one email covering every new steal."""
     top = steals[0]
     o = top["best"]
-    if len(steals) == 1:
+    if all(s.get("rt_only") for s in steals):
+        back = top["home"][0][1] if top["home"] else None
+        subject = (f"🚨 Round trip {money(top['total'])}: {o['origin']}→{o['destination']} {day_str(top['day'])}"
+                   + (f" to {day_str(back)}" if back else "") + f" ({airline(o)})")
+        if len(steals) > 1:
+            subject += f", plus {len(steals) - 1} more"
+    elif len(steals) == 1:
         subject = (f"🚨 Flight steal: {money(top['price'])} one-way {o['origin']}→{o['destination']} "
                    f"{day_str(top['day'])} ({airline(o)}, {stops_word(o)})")
     else:
@@ -800,8 +841,10 @@ def steal_email(watch, steals, now, tz):
             f'<div style="{CARD}">'
             f'<div style="font-size:15px;font-weight:600">{escape(day_str(s["day"]))} '
             f'to {escape(place(o["destination"]))}</div>'
-            f'<div style="font-size:30px;font-weight:700;margin:2px 0">{money(s["price"])} '
-            f'<span style="font-size:14px;font-weight:400;color:#666">one way</span></div>'
+            f'<div style="font-size:30px;font-weight:700;margin:2px 0">'
+            f'{money(s["total"] if s.get("rt_only") else s["price"])} '
+            f'<span style="font-size:14px;font-weight:400;color:#666">'
+            f'{"round trip" if s.get("rt_only") else "one way"}</span></div>'
             f'<div>{escape(flight_line(o))}</div>'
             f'<div style="{GOOD};margin-top:6px">{"<br>".join("✔ " + escape(r) for r in s["reasons"])}</div>'
             + "".join(f'<div style="margin-top:6px">{escape(x)}</div>' for x in extra)

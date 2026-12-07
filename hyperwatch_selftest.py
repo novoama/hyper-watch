@@ -236,6 +236,27 @@ def main():
     check("out + back under the round-trip price alerts",
           len(sent) == 1 and "round trip for $175, at or under your $180" in sent[0][1], str([s[1][:200] for s in sent]))
 
+    # 6b. Preferred airport: Newark first, others only when much cheaper
+    pref_cfg = CONFIG.replace('steal_one_way = 75\n', '').replace('steal_round_trip = 180', 'steal_round_trip = 240\nprefer_airport = "EWR"\nprefer_margin = 50\nunder_60_day_low_percent = 0\nsudden_drop_percent = 0')
+    boxp = Sandbox(pref_cfg)
+    boxp.run(at(11, 17, 3, 4))
+    boxp.google.out[date(2026, 12, 10)] = 100     # JFK $100, EWR $130
+    boxp.google.back[date(2026, 12, 14)] = 80     # home to EWR $80
+    code, sent = boxp.run(at(11, 17, 5, 4))
+    body = sent[0][1] if sent else ""
+    check("with Newark preferred, a $210 Newark round trip alerts instead of the $180 JFK one",
+          len(sent) == 1 and "round trip from Newark (EWR) for $210" in body and sent[0][0].startswith("🚨 Round trip $210: EWR") and "more" not in sent[0][0],
+          str([x[0] for x in sent]) + body[:300])
+    boxp2 = Sandbox(pref_cfg.replace("prefer_margin = 50", "prefer_margin = 20"))
+    boxp2.google.default_out, boxp2.google.default_back = 300, 300
+    boxp2.run(at(11, 17, 3, 4))
+    boxp2.google.out[date(2026, 12, 10)] = 100
+    boxp2.google.back[date(2026, 12, 14)] = 125   # EWR total 255 (over), JFK total 225, $30 cheaper
+    code, sent = boxp2.run(at(11, 17, 5, 4))
+    body = sent[0][1] if sent else ""
+    check("another airport alerts when it beats Newark by the margin and Newark is over the cap",
+          len(sent) == 1 and "$30 less than the best Newark (EWR) round trip ($255)" in body, body[:400])
+
     # 7. Under that day's own 60-day low (a pricey holiday day, nowhere near the $75 mark)
     box2 = Sandbox()
     box2.google.default_out, box2.google.history = 420, (380, 700)
