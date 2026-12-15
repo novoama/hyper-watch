@@ -128,3 +128,4 @@ max_stops = 1
 max_hours = 30
 email_to_secret = "EMAIL_TO_KOREA"
 email_settings = true
+send_test = "Dec 15, redesigned email"   # change this text to send another [TEST] email

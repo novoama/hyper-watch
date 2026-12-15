@@ -92,6 +92,7 @@ WATCH_DEFAULTS = {
     "avoid_airlines": [],     # never these airlines
     "paused": False,          # true = this watch skips its checks and sends nothing
     "email_settings": False,  # true = whoever gets this watch's emails can change it by email (see SETTINGS BY EMAIL)
+    "send_test": "",          # any new text here sends one [TEST] copy of the watch's hello email on the next check
 }
 WATCH_REQUIRED = ("name", "origins", "destinations", "depart_between", "return_between")
 AIRPORT_NAMES = {
@@ -288,6 +289,7 @@ def check_watch(w, n, settings):
             raise ConfigError(f'{where} email_to_secret should be a secret name like "EMAIL_TO_KOREA"')
         watch["summary_at"] = _moments(watch["summary_at"], f"{where} summary_at", settings["tz"])
         watch["note"] = str(watch["note"]).strip()
+        watch["send_test"] = str(watch["send_test"]).strip()
         watch["airlines"] = _names(watch["airlines"], f"{where} airlines")
         watch["avoid_airlines"] = _names(watch["avoid_airlines"], f"{where} avoid_airlines")
         for key in ("paused", "email_settings"):
@@ -922,11 +924,15 @@ def steal_email(watch, steals, now, tz, memory=None, out_days=()):
             for s in rest) + "."
         text += [line, ""]
         html.append(f"<p>{escape(line)}</p>")
+    foot = f"Checked {local_str(now, tz)}. {FINE_PRINT}"
     if watch["email_settings"]:
         more_text, more_html = settings_block(watch, memory or {}, list(out_days), now)
-        text += more_text + [""]
-        html.append(more_html)
-    foot = f"Checked {local_str(now, tz)}. {FINE_PRINT}"
+        text += more_text + ["", foot]
+        rows = [_section("Deal found" if len(steals) == 1 else f"{len(steals)} deals found", "".join(html[1:])),
+                more_html,
+                f'<tr><td style="padding:14px 22px 20px;color:{SOFT};font-size:12px;border-top:1px solid {LINE}">'
+                f"{escape(foot)}</td></tr>"]
+        return subject, "\n".join(text), _shell(watch, "Deal alert", rows)
     text.append(foot)
     html.append(f'<p style="{MUTED}">{escape(foot)}</p></div>')
     return subject, "\n".join(text), "".join(html)
@@ -957,6 +963,8 @@ def scope_text(watch, out_days, back_days):
 
 def overview_email(kind, watch, memory, out_days, back_days, now, tz, repo):
     """kind "launch": the hello when a watch starts. kind "summary": where prices stand."""
+    if watch["email_settings"]:
+        return trip_email(kind, watch, memory, out_days, back_days, now, tz, repo)
     if kind == "launch":
         subject = f"✈️ Now watching: {watch['name']}"
         intro = (scope_text(watch, out_days, back_days)
@@ -1005,10 +1013,6 @@ def overview_email(kind, watch, memory, out_days, back_days, now, tz, repo):
                 f"You'll get an alert for</div>"
                 + "".join(f'<div style="margin:4px 0">• {escape(r)}</div>' for r in rules_text(watch))
                 + "</div>")
-    if watch["email_settings"]:
-        more_text, more_html = settings_block(watch, memory, out_days, now)
-        text += more_text
-        html.append(more_html)
     foot = f"Sent {local_str(now, tz)}. {FINE_PRINT}"
     text += ["", foot]
     html.append(f'<p style="{MUTED}">{escape(foot)}')
@@ -1386,46 +1390,213 @@ def current_settings(watch):
     ]
 
 
-def settings_block(watch, memory, out_days, now):
-    """-> (text lines, html) for the "change your settings" part of a watch's emails."""
+# Look of the emails for watches with email_settings: built from tables with inline styles,
+# which is what Gmail, Outlook and phone mail apps all draw the same way.
+INK, SOFT, LINE, PANEL, ACCENT = "#1b1f24", "#5f6b7a", "#e6e9ee", "#f6f8fb", "#1a73e8"
+PAGE = ("font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;"
+        f"color:{INK};line-height:1.45;font-size:15px")
+LABEL = f"font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:{SOFT};font-weight:600"
+
+
+def _btn(label, href, primary=True):
+    look = (f"background:{ACCENT};color:#ffffff;border:1px solid {ACCENT}" if primary
+            else f"background:#ffffff;color:{ACCENT};border:1px solid #c6d8f7")
+    return (f'<a href="{escape(href)}" style="display:inline-block;{look};text-decoration:none;'
+            f'padding:9px 14px;border-radius:8px;font-weight:600;font-size:14px;margin:0 6px 8px 0">'
+            f"{escape(label)}</a>")
+
+
+def _section(title, inner):
+    return (f'<tr><td style="padding:18px 22px 4px"><div style="{LABEL}">{escape(title)}</div></td></tr>'
+            f'<tr><td style="padding:6px 22px 8px">{inner}</td></tr>')
+
+
+def _shell(watch, kicker, rows):
+    """One email: a coloured band with the watch's trip, then the sections."""
+    (d1, d2), (r1, r2) = watch["depart"], watch["back"]
+    span = lambda a, b: day_str(a) if a == b else f"{day_str(a)} – {day_str(b)}"  # noqa: E731
+    trip = (f"{'/'.join(watch['origins'])} → {'/'.join(watch['destinations'])} · out {span(d1, d2)} · "
+            f"back {span(r1, r2)}")
+    return (f'<div style="background:#eef1f5;padding:16px 8px"><table role="presentation" width="100%" '
+            f'cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:#ffffff;'
+            f'border-radius:14px;overflow:hidden;border:1px solid {LINE};{PAGE}">'
+            f'<tr><td style="background:#0f3d7a;padding:18px 22px;color:#ffffff">'
+            f'<div style="font-size:12px;letter-spacing:.08em;text-transform:uppercase;opacity:.8">{escape(kicker)}</div>'
+            f'<div style="font-size:21px;font-weight:700;margin-top:2px">{escape(watch["name"])}</div>'
+            f'<div style="font-size:13px;opacity:.85;margin-top:4px">{escape(trip)}</div></td></tr>'
+            + "".join(rows) + "</table></div>")
+
+
+def _leg_html(label, o, day, watch):
+    link = search_url(day, o["origin"], o["destination"], watch["max_stops"])
+    lands = clock(o["lands"]) + (" +1" if o["next_day"] else "")
+    return (f'<tr><td style="padding:8px 0;border-top:1px solid {LINE};vertical-align:top;width:58px;'
+            f'color:{SOFT};font-size:13px">{escape(label)}</td>'
+            f'<td style="padding:8px 0;border-top:1px solid {LINE}">'
+            f'<div style="font-weight:600">{escape(day_str(day))} · {escape(o["origin"])} → {escape(o["destination"])}'
+            f' · {money(o["price"])}</div>'
+            f'<div style="color:{SOFT};font-size:13px">{escape(airline(o))} · {escape(stops_str(o))} · '
+            f'{escape(clock(o["leaves"]))} → {escape(lands)} · {escape(length(o["minutes"]))}</div></td>'
+            f'<td style="padding:8px 0;border-top:1px solid {LINE};text-align:right;vertical-align:middle">'
+            f'<a href="{escape(link)}" style="color:{ACCENT};font-weight:600;font-size:13px;text-decoration:none">'
+            f"View&nbsp;→</a></td></tr>")
+
+
+def _mailer(watch):
     smtp = smtp_settings()
-    sender = smtp[0] if smtp else ""
-    tip = suggested_steal(watch, memory, out_days, now) if out_days else None
-    text = ["", "Your settings:"] + ["  " + x for x in current_settings(watch)]
-    html = [f'<div style="{CARD}"><div style="font-weight:600;margin-bottom:6px">Your settings</div>'
-            + "".join(f'<div style="margin:3px 0">{escape(x)}</div>' for x in current_settings(watch))]
+    if not smtp:
+        return None
+    subject = quote(f"Settings: {watch['name']}")
+    return lambda body: f"mailto:{smtp[0]}?subject={subject}&body={quote(body)}"  # noqa: E731
+
+
+def _stats_html(tip, now_price):
+    cells = [("Now", money(now_price), INK)]
     if tip:
-        line = (f"Suggested steal price: {money(tip['price'])} round trip. Over the past 60 days these flights "
-                f"usually cost about {money(tip['typical'])} together and were as low as {money(tip['low'])}, "
-                f"so {money(tip['price'])} or less would be one of the cheapest stretches. "
-                f"Right now it's {money(tip['now'])}"
-                + (", already at or under that." if tip["now"] <= tip["price"] else "."))
-        text += ["", line]
-        html.append(f'<div style="margin-top:8px;{GOOD}">{escape(line)}</div>')
+        cells += [("60-day low", money(tip["low"]), "#0b7a34"), ("Typical", money(tip["typical"]), SOFT)]
+    return ('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:10px">'
+            "<tr>" + "".join(
+                f'<td style="background:{PANEL};border-radius:10px;padding:10px 12px;width:33%">'
+                f'<div style="{LABEL};font-size:11px">{escape(k)}</div>'
+                f'<div style="font-size:18px;font-weight:700;color:{c}">{escape(v)}</div></td>'
+                + ('<td style="width:8px"></td>' if i < len(cells) - 1 else "")
+                for i, (k, v, c) in enumerate(cells)) + "</tr></table>")
+
+
+def settings_block(watch, memory, out_days, now):
+    """-> (text lines, html table rows) for the "steal price / quick actions / your settings" part."""
+    mail = _mailer(watch)
+    tip = suggested_steal(watch, memory, out_days, now) if out_days else None
+    rows, text = [], []
+    # steal price
+    cap = watch["steal_round_trip"]
+    if cap:
+        now_line = f"You'll get an email when a round trip is {money(cap)} or less."
+    elif watch["under_60_day_low_percent"] or watch["sudden_drop_percent"]:
+        now_line = "Not set yet, so for now you'll only hear about unusual price drops."
+    else:
+        now_line = "Not set yet, so you won't get alerts until you pick one."
+    tip_line = ""
+    if tip:
+        tip_line = (f"Suggested: {money(tip['price'])}. That's halfway between the 60-day low ({money(tip['low'])}) "
+                    f"and a better-than-usual price, so it only triggers on a real deal.")
     elif out_days:
-        line = "A suggested steal price comes once the 60-day price history for both flights has loaded."
-        text += ["", line]
-        html.append(f'<div style="margin-top:8px;{MUTED}">{escape(line)}</div>')
-    how = ("To change anything, reply to this email with one setting per line. For example:")
-    text += ["", how] + [f"  {cmd}  -> {what}" for cmd, what in SETTINGS_HELP]
-    html.append(f'<div style="margin-top:10px">{escape(how)}</div>'
-                + "".join(f'<div style="margin:3px 0"><code>{escape(cmd)}</code> '
-                          f'<span style="{MUTED}">{escape(what)}</span></div>' for cmd, what in SETTINGS_HELP))
-    if sender:
-        subject = f"Settings: {watch['name']}"
-        mail = lambda body: f"mailto:{sender}?subject={quote(subject)}&body={quote(body)}"  # noqa: E731
-        buttons = []
+        tip_line = "A suggested price appears once 60 days of price history has loaded for both flights."
+    inner = (f'<div style="font-size:26px;font-weight:700">{money(cap) if cap else "Not set"}'
+             f'<span style="font-size:14px;font-weight:400;color:{SOFT}"> round trip</span></div>'
+             f'<div style="margin-top:2px">{escape(now_line)}</div>'
+             + (f'<div style="margin-top:8px;color:#0b7a34">{escape(tip_line)}</div>' if tip_line else ""))
+    if mail:
+        inner += '<div style="margin-top:12px">' + (
+            _btn(f"Use {money(tip['price'])}", mail(f"steal {tip['price']}")) if tip and tip["price"] != cap else "") + _btn(
+            "Pick my own price", mail(f"steal {cap or (tip['price'] if tip else '')}"), primary=not (tip and tip["price"] != cap)) + "</div>"
+    rows.append(_section("Steal price", inner))
+    text += ["", "STEAL PRICE: " + (money(cap) + " round trip" if cap else "not set"), now_line]
+    if tip_line:
+        text.append(tip_line)
+    # quick actions
+    if mail:
+        acts = [("Send prices now", "prices"), ("Resume alerts" if watch["paused"] else "Pause alerts",
+                                                "resume" if watch["paused"] else "pause")]
+        acts.append(("Allow 1 stop", "stops 1") if watch["max_stops"] == 0 else ("Nonstop only", "nonstop only"))
+        acts.append(("Turn drop alerts " + ("off" if watch["under_60_day_low_percent"] or watch["sudden_drop_percent"]
+                                            else "on"),
+                     "drop alerts " + ("off" if watch["under_60_day_low_percent"] or watch["sudden_drop_percent"] else "on")))
+        rows.append(_section("Quick actions", "".join(_btn(l, mail(b), primary=False) for l, b in acts)))
+    # settings table with a change link on each row
+    (d1, d2), (r1, r2) = watch["depart"], watch["back"]
+    span = lambda a, b: day_str(a) if a == b else f"{day_str(a)} – {day_str(b)}"  # noqa: E731
+    short = lambda d: f"{d:%b} {d.day}"  # noqa: E731
+    dates_cmd = (f"dates {short(d1)} to {short(r1)}" if d1 == d2 and r1 == r2
+                 else f"leave {short(d1)} to {short(d2)}\nreturn {short(r1)} to {short(r2)}")
+    drops = watch["under_60_day_low_percent"] or watch["sudden_drop_percent"]
+    table = [
+        ("Dates", f"Out {span(d1, d2)}, back {span(r1, r2)}", dates_cmd),
+        ("Airports", f"{', '.join(watch['origins'])} → {', '.join(watch['destinations'])}",
+         f"from {', '.join(watch['origins'])}\nto {', '.join(watch['destinations'])}"),
+        ("Airlines", airline_scope(watch)[:1].upper() + airline_scope(watch)[1:],
+         "airlines " + (", ".join(watch["airlines"]) if watch["airlines"] else "Korean Air, Asiana")),
+        ("Avoid", ", ".join(watch["avoid_airlines"]) or "Nothing", "avoid " + (", ".join(watch["avoid_airlines"]) or "")),
+        ("Stops", "Nonstop only" if watch["max_stops"] == 0 else f"Up to {watch['max_stops']}",
+         "nonstop only" if watch["max_stops"] else "stops 1"),
+        ("Longest trip", f"{watch['max_hours']:g} hours each way", f"max hours {watch['max_hours']:g}"),
+        ("One-way steal", money(watch["steal_one_way"]) if watch["steal_one_way"] else "Not set",
+         f"one way steal {watch['steal_one_way'] or ''}"),
+        ("Drop alerts", "On" if drops else "Off", "drop alerts " + ("off" if drops else "on")),
+        ("Status", "Paused" if watch["paused"] else "Watching", "resume" if watch["paused"] else "pause"),
+    ]
+    cells = "".join(
+        f'<tr><td style="padding:8px 0;border-top:1px solid {LINE};color:{SOFT};font-size:13px;width:110px">{escape(k)}</td>'
+        f'<td style="padding:8px 0;border-top:1px solid {LINE};font-weight:600">{escape(v)}</td>'
+        f'<td style="padding:8px 0;border-top:1px solid {LINE};text-align:right">'
+        + (f'<a href="{escape(mail(cmd))}" style="color:{ACCENT};font-size:13px;font-weight:600;text-decoration:none">'
+           f"Change</a>" if mail else "") + "</td></tr>"
+        for k, v, cmd in table)
+    rows.append(_section("Your settings", '<table role="presentation" width="100%" cellpadding="0" '
+                                         f'cellspacing="0">{cells}</table>'))
+    text += ["", "YOUR SETTINGS"] + [f"  {k}: {v}" for k, v, _ in table]
+    # how it works
+    how = ("Every button and Change link opens a reply that's already written: edit it if you like and press "
+           "send. You can also just reply with one setting per line. The next check, within about 5 minutes, "
+           "uses it and answers with your updated settings.")
+    cmds = "".join(f'<div style="margin:2px 0"><code style="background:{PANEL};padding:1px 5px;border-radius:4px;'
+                   f'color:{INK}">{escape(c)}</code> <span style="color:{SOFT}">{escape(w)}</span></div>'
+                   for c, w in SETTINGS_HELP)
+    rows.append(_section("Changing things", f'<div style="color:{SOFT};font-size:13px;margin-bottom:8px">'
+                                            f'{escape(how)}</div><div style="font-size:13px">{cmds}</div>'))
+    text += ["", "CHANGING THINGS", how] + [f"  {c}  -> {w}" for c, w in SETTINGS_HELP]
+    return text, "".join(rows)
+
+
+def trip_email(kind, watch, memory, out_days, back_days, now, tz, repo):
+    """The "now watching" and "price check" emails for watches with email_settings."""
+    subject = (f"✈️ Now watching: {watch['name']}" if kind == "launch" else f"✈️ Price check: {watch['name']}")
+    trips = best_round_trips(watch, memory, out_days, now, count=4)
+    tip = suggested_steal(watch, memory, out_days, now)
+    rows, text = [], [watch["name"], ""]
+    if watch["note"]:
+        rows.append(f'<tr><td style="padding:14px 22px 0"><div style="background:#fff4d6;padding:10px 12px;'
+                    f'border-radius:8px">{escape(watch["note"])}</div></td></tr>')
+        text += [watch["note"], ""]
+    intro = ("I'm checking every few minutes and will email you only when a fare is a real deal."
+             if kind == "launch" else "Here's where prices stand right now.")
+    rows.append(f'<tr><td style="padding:16px 22px 0;color:{SOFT}">{escape(intro)}</td></tr>')
+    text.append(intro)
+    if trips:
+        total, d_out, d_back, a, b = trips[0]
+        hero = (f'<div style="font-size:34px;font-weight:800;letter-spacing:-.01em">{money(total)}'
+                f'<span style="font-size:14px;font-weight:500;color:{SOFT}"> round trip, per person</span></div>'
+                f'<div style="color:{SOFT};font-size:13px">{(d_back - d_out).days} nights · booked as two one-ways</div>'
+                f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:10px">'
+                f'{_leg_html("Out", a, d_out, watch)}{_leg_html("Back", b, d_back, watch)}</table>'
+                + _stats_html(tip, total))
+        rows.append(_section("Cheapest right now", hero))
+        text += ["", f"CHEAPEST RIGHT NOW: {money(total)} round trip ({(d_back - d_out).days} nights, two one-ways)",
+                 f"  Out  {day_str(d_out)}: {money(a['price'])} {flight_line(a)}",
+                 f"  Back {day_str(d_back)}: {money(b['price'])} {flight_line(b)}"]
         if tip:
-            buttons.append((f"Use {money(tip['price'])} steal price", mail(f"steal {tip['price']}")))
-        buttons += [("Send prices now", mail("prices")),
-                    ("Pause" if not watch["paused"] else "Resume", mail("pause" if not watch["paused"] else "resume")),
-                    ("Change settings", mail("steal \nairlines \ndates "))]
-        html.append('<div style="margin-top:12px">' + " ".join(
-            f'<a href="{escape(href)}" style="{BUTTON};margin:0 6px 6px 0">{escape(label)}</a>'
-            for label, href in buttons) + "</div>")
-        text.append("Buttons in this email open a ready-made reply; just press send.")
-    html.append("</div>")
-    return text, "".join(html)
+            text.append(f"  60-day low {money(tip['low'])}, typical {money(tip['typical'])}")
+        if len(trips) > 1:
+            more = "".join(
+                f'<tr><td style="padding:7px 0;border-top:1px solid {LINE}">{escape(day_str(o))} → {escape(day_str(r))}'
+                f' <span style="color:{SOFT};font-size:13px">({escape(airline(x))} / {escape(airline(y))})</span></td>'
+                f'<td style="padding:7px 0;border-top:1px solid {LINE};text-align:right;font-weight:700">{money(t)}</td></tr>'
+                for t, o, r, x, y in trips[1:])
+            rows.append(_section("Other dates", f'<table role="presentation" width="100%" cellpadding="0" '
+                                                f'cellspacing="0">{more}</table>'))
+            text += ["", "OTHER DATES"] + [f"  {day_str(o)} → {day_str(r)}: {money(t)}" for t, o, r, _, _ in trips[1:]]
+    else:
+        rows.append(_section("Cheapest right now", "<div>Prices are still loading.</div>"))
+    more_text, more_html = settings_block(watch, memory, out_days, now)
+    rows.append(more_html)
+    text += more_text
+    foot = f"Sent {local_str(now, tz)}. {FINE_PRINT}"
+    rows.append(f'<tr><td style="padding:14px 22px 20px;color:{SOFT};font-size:12px;border-top:1px solid {LINE}">'
+                f'{escape(foot)}' + (f' <a href="{escape(table_url(repo))}" style="color:{ACCENT}">Every day\'s price</a>.'
+                                     if repo else "") + "</td></tr>")
+    text += ["", foot]
+    kicker = "Now watching" if kind == "launch" else "Price check"
+    return subject, "\n".join(text), _shell(watch, kicker, rows)
 
 
 def answer_settings_mail(watch, state, now, settings, to, msg_id, said, problems, unknown, notes=()):
@@ -1450,7 +1621,11 @@ def answer_settings_mail(watch, state, now, settings, to, msg_id, said, problems
         paras.append("Here's how this watch is set up.")
     text_lines, block = settings_block(watch, memory, out_days, now)
     text = "\n\n".join(paras) + "\n" + "\n".join(text_lines)
-    html = (f'<div style="{FONT}">' + "".join(f"<p>{escape(p)}</p>" for p in paras) + block + "</div>")
+    lead = "".join(f'<div style="margin:0 0 8px">{escape(p)}</div>' for p in paras)
+    tone = "#fdecea" if problems else ("#e8f5ec" if said else PANEL)
+    html = _shell(watch, "Your settings", [
+        f'<tr><td style="padding:16px 22px 0"><div style="background:{tone};border-radius:10px;padding:12px 14px">'
+        f"{lead}</div></td></tr>", block])
     send_email(title, text, html, to=[to], in_reply_to=msg_id)
 
 
@@ -1787,6 +1962,10 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
     if not memory.get("launched") and covered >= 0.85 and read >= 0.8 * due:
         if say(*overview_email("launch", watch, memory, out_days, back_days, now, tz, repo)):
             memory["launched"] = iso(now)
+    if watch["send_test"] and memory.get("test_sent") != watch["send_test"] and covered >= 0.85:
+        subject, text, html = overview_email("launch", watch, memory, out_days, back_days, now, tz, repo)
+        if say(f"[TEST] {subject}", text, html):
+            memory["test_sent"] = watch["send_test"]
     sent = memory.setdefault("summaries", [])
     wanted = [m.strftime("%Y-%m-%d %H:%M") for m in watch["summary_at"] if m <= now < m + timedelta(hours=12)]
     wanted = [stamp for stamp in wanted if stamp not in sent]

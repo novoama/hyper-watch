@@ -362,15 +362,22 @@ def main():
     check("mail from anyone else, and our own mail, is left alone", FakeBox.marked == [1], FakeBox.marked)
     check("the answer says what changed and shows the settings",
           len(replies) == 1 and replies[0][0].startswith("✅ Settings updated") and replies[0][3] == ["me@example.com"]
-          and "round-trip steal price $300" in replies[0][1] and "Airlines: only United" in replies[0][1], replies[:1])
+          and "round-trip steal price $300" in replies[0][1] and "Airlines: Only United" in replies[0][1], replies[:1])
     flights = [l for l in boxs.log.splitlines() if "·" in l and "round trip" not in l]
     check("the run uses the new settings at once (only United flights)",
           flights and all("United" in l for l in flights) and "JetBlue" not in boxs.log, boxs.log[-800:])
     launch = [s for s in sent if s[0].startswith("✈️ Now watching")]
     check("its emails carry the settings, a suggested steal price and ready-made reply buttons",
-          launch and "Your settings:" in launch[0][1] and "Suggested steal price: $" in launch[0][1]
+          launch and "YOUR SETTINGS" in launch[0][1] and "Suggested: $" in launch[0][1]
           and "mailto:watch@example.com?subject=Settings" in launch[0][2], (launch[0][1][-1500:] if launch else sent))
     check("'prices' sends where prices stand", any(s[0].startswith("✈️ Price check") for s in sent), [s[0] for s in sent])
+    FakeBox.inbox = []
+    cfg = (CONFIG + "email_settings = true\n").replace("steal_one_way = 75", 'steal_one_way = 75\nsend_test = "a"')
+    (boxs.dir / "hyperwatch.toml").write_text(cfg, encoding="utf-8")
+    code, sent = boxs.run(at(11, 17, 3, 20))
+    code, again = boxs.run(at(11, 17, 3, 40))
+    check("send_test sends one [TEST] hello, once per new label",
+          [x[0] for x in sent] == ["[TEST] ✈️ Now watching: NYC → Puerto Rico, December"] and not again, [x[0] for x in sent + again])
     FakeBox.marked, replies[:] = [], []
     FakeBox.inbox = [mail("me@example.com", good, body="leave Dec 20\nreturn Dec 2\nsteal 250")]
     boxs.run(at(11, 17, 4, 4))
