@@ -131,8 +131,8 @@ class Sandbox:
         hw.DATA_DIR = self.dir / "data"
         hw.STATE_PATH = hw.DATA_DIR / "state.json"
         hw.LATEST_PATH = hw.DATA_DIR / "latest.md"
-        self.sent, self.switched_off = [], 0
-        hw.tell = lambda subject, text, html: (self.sent.append((subject, text, html)), True)[1]
+        self.sent, self.to, self.switched_off = [], [], 0
+        hw.tell = lambda subject, text, html, to=None: (self.sent.append((subject, text, html)), self.to.append(to), True)[2]
         hw.switch_off = lambda: setattr(self, "switched_off", self.switched_off + 1)
         hw.time.sleep = lambda seconds: None
         self.google = FakeGoogle()
@@ -256,6 +256,21 @@ def main():
     body = sent[0][1] if sent else ""
     check("another airport alerts when it beats Newark by the margin and Newark is over the cap",
           len(sent) == 1 and "$30 less than the best Newark (EWR) round trip ($255)" in body, body[:400])
+
+    # 6c. A watch with its own address: falls back to EMAIL_TO until its secret is set
+    own_cfg = CONFIG + 'email_to_secret = "EMAIL_TO_TEST"\n'
+    os.environ.pop("EMAIL_TO_TEST", None)
+    boxo = Sandbox(own_cfg)
+    boxo.run(at(11, 17, 3, 4))
+    check("its hello goes to the main address while its own secret is empty",
+          len(boxo.sent) == 1 and boxo.to == [None], str(boxo.to))
+    os.environ["EMAIL_TO_TEST"] = "someone@example.com"
+    boxo.google.out[date(2026, 12, 10)] = 60
+    code, sent = boxo.run(at(11, 17, 5, 4))
+    check("once its secret is set, its alerts go there",
+          len(sent) >= 1 and boxo.to[-1] == ["someone@example.com"], str(boxo.to))
+    os.environ.pop("EMAIL_TO_TEST", None)
+    del boxo.google.out[date(2026, 12, 10)]
 
     # 7. Under that day's own 60-day low (a pricey holiday day, nowhere near the $75 mark)
     box2 = Sandbox()
@@ -445,7 +460,7 @@ def main():
           str(calls))
     os.environ.update(EMAIL_FROM="a@example.com", EMAIL_APP_PASSWORD="abcd efgh", EMAIL_TO="b@example.com")
     emails = []
-    hw.send_email = lambda subject, text, html: emails.append(subject)
+    hw.send_email = lambda subject, text, html, to=None: emails.append(subject)
     calls.clear()
     with contextlib.redirect_stdout(io.StringIO()):
         ok = hw.tell("subject", "text", "<p>x</p>")

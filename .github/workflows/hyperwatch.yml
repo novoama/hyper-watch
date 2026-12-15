@@ -45,6 +45,7 @@ jobs:
       EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
       EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
       EMAIL_TO: ${{ secrets.EMAIL_TO }}
+      EMAIL_TO_KOREA: ${{ secrets.EMAIL_TO_KOREA }}  # the Korea watch's own address, once it's set
       SMTP_HOST: ${{ secrets.SMTP_HOST }}
       SMTP_PORT: ${{ secrets.SMTP_PORT }}
       GITHUB_TOKEN: ${{ github.token }}

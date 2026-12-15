@@ -28,6 +28,7 @@ import json
 import os
 import random
 import smtplib
+import re
 import statistics
 import sys
 import time
@@ -77,12 +78,15 @@ WATCH_DEFAULTS = {
     "note": "",               # a line of your own that goes at the top of its emails
     "prefer_airport": None,   # e.g. "EWR": round trips from/to here come first
     "prefer_margin": 50,      # a round trip using other airports only alerts if it's this much cheaper
+    "email_to_secret": None,  # e.g. "EMAIL_TO_KOREA": this watch's emails go to the address(es) in that
+                              # GitHub secret instead of EMAIL_TO (falls back to EMAIL_TO while it's empty)
 }
 WATCH_REQUIRED = ("name", "origins", "destinations", "depart_between", "return_between")
 AIRPORT_NAMES = {
     "EWR": "Newark", "JFK": "JFK", "LGA": "LaGuardia", "HPN": "Westchester", "SWF": "Stewart",
     "ISP": "Islip", "TTN": "Trenton", "ACY": "Atlantic City", "PHL": "Philadelphia",
     "SJU": "San Juan", "BQN": "Aguadilla", "PSE": "Ponce",
+    "ICN": "Seoul Incheon", "GMP": "Seoul Gimpo",
 }
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 HISTORY_HOURS = 96      # hourly price memory per day, for the sudden-drop rule
@@ -237,6 +241,8 @@ def load_config(path=None):
             watch["prefer_airport"] = pref
         if not (_num(watch["prefer_margin"]) and watch["prefer_margin"] >= 0):
             raise ConfigError(f"{where} prefer_margin should be a dollar amount like 50")
+        if watch["email_to_secret"] is not None and not re.fullmatch(r"[A-Z][A-Z0-9_]*", str(watch["email_to_secret"])):
+            raise ConfigError(f'{where} email_to_secret should be a secret name like "EMAIL_TO_KOREA"')
         watch["summary_at"] = _moments(watch["summary_at"], f"{where} summary_at", settings["tz"])
         watch["note"] = str(watch["note"]).strip()
         if watch["id"] in {x["id"] for x in watches}:
@@ -1011,8 +1017,18 @@ def smtp_settings():
     return (sender, password, to) if sender and password and to else None
 
 
-def send_email(subject, text, html):
-    sender, password, to = smtp_settings()
+def watch_recipients(watch):
+    """The addresses in this watch's own secret, or None to use EMAIL_TO."""
+    name = watch.get("email_to_secret")
+    if not name:
+        return None
+    to = [a.strip() for a in os.environ.get(name, "").split(",") if a.strip()]
+    return to or None
+
+
+def send_email(subject, text, html, to=None):
+    sender, password, default_to = smtp_settings()
+    to = to or default_to
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = formataddr(("Flight Watch", sender))
@@ -1063,13 +1079,13 @@ def open_issue(subject, body):
         github_api("POST", "issues", {"title": subject, "body": body})
 
 
-def tell(subject, text, html):
+def tell(subject, text, html, to=None):
     """Reach you: by email when the email secrets are set, otherwise (or if email fails)
-    by opening a GitHub issue, which GitHub emails to you."""
+    by opening a GitHub issue, which GitHub emails to you. `to` overrides EMAIL_TO."""
     if smtp_settings():
         try:
-            send_email(subject, text, html)
-            print(f"📧 Sent: {subject}")
+            send_email(subject, text, html, to)
+            print(f"📧 Sent{' (to its own address)' if to else ''}: {subject}")
             return True
         except Exception as e:
             print(f"✗ Email failed ({type(e).__name__}: {str(e)[:200]}). Opening a GitHub issue instead.")
@@ -1183,6 +1199,7 @@ def print_table(watch, memory, out_days, back_days, now):
 def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary_now=False):
     """-> (searches that came back, searches tried, whether this watch is over)"""
     tz = settings["tz"]
+    say = lambda subject, text, html: tell(subject, text, html, to=watch_recipients(watch))  # noqa: E731
     today = now.astimezone(tz).date()
     stage = phase(watch, today)
     if stage != "on":
@@ -1196,7 +1213,7 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
           f"{len(tasks)} searches this run")
     if not out_days:
         print("  Every travel day in this watch has passed.")
-        if not memory.get("ended") and not dry_run and tell(*plain_email(
+        if not memory.get("ended") and not dry_run and say(*plain_email(
                 f"✈️ Finished watching: {watch['name']}",
                 [f'Every travel day in "{watch["name"]}" has now passed, so this watch has stopped.'])):
             memory["ended"] = iso(now)
@@ -1234,13 +1251,13 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
     covered = coverage(memory, (("out", out_days), ("back", back_days)), now)
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     if not memory.get("launched") and covered >= 0.85 and read >= 0.8 * due:
-        if tell(*overview_email("launch", watch, memory, out_days, back_days, now, tz, repo)):
+        if say(*overview_email("launch", watch, memory, out_days, back_days, now, tz, repo)):
             memory["launched"] = iso(now)
     sent = memory.setdefault("summaries", [])
     wanted = [m.strftime("%Y-%m-%d %H:%M") for m in watch["summary_at"] if m <= now < m + timedelta(hours=12)]
     wanted = [stamp for stamp in wanted if stamp not in sent]
     if (wanted or summary_now) and covered >= 0.85:
-        if tell(*overview_email("summary", watch, memory, out_days, back_days, now, tz, repo)):
+        if say(*overview_email("summary", watch, memory, out_days, back_days, now, tz, repo)):
             sent.extend(wanted)
 
     confirmed = []
@@ -1250,7 +1267,7 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
             print(f"  ✗ {day_str(s['day'])} {money(s['price'])} was gone on a second look; not alerting")
         else:
             confirmed.append(s)
-    if confirmed and tell(*steal_email(watch, confirmed, now, tz)):
+    if confirmed and say(*steal_email(watch, confirmed, now, tz)):
         for s in confirmed:
             memory.setdefault("alerts", {})[s["day"].isoformat()] = {
                 "price": s["price"], "total": s["total"], "at": iso(now)}

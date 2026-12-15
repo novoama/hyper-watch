@@ -111,3 +111,17 @@ prefer_airport = "EWR"     # Mark, Dec 7: "prioritize EWR, only notify me if the
 prefer_margin = 50
 under_60_day_low_percent = 0
 sudden_drop_percent = 0
+
+# Since Dec 15: Mark's Korea trip. Out Wed Jan 21, home Sat Jan 31 (10 nights), any NYC airport.
+# Its emails go to the address in the EMAIL_TO_KOREA secret once that secret exists; until then
+# they go to the usual EMAIL_TO. No price bar yet, so it only alerts on unusual drops.
+[[watch]]
+name = "NYC → Korea, Jan 21 to Jan 31"
+origins = ["EWR", "JFK", "LGA"]
+destinations = ["ICN", "GMP"]   # Seoul Incheon, Seoul Gimpo
+depart_between = ["2027-01-21", "2027-01-21"]
+return_between = ["2027-01-31", "2027-01-31"]
+nights = [10, 10]
+max_stops = 1
+max_hours = 30
+email_to_secret = "EMAIL_TO_KOREA"
