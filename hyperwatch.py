@@ -17,6 +17,9 @@ A day is a steal when ANY of these is true:
   4. it drops sudden_drop_percent below what that same day cost over the last
      day or so, to a price lower than 3 out of 4 days in the past two months
 
+A watch with email_settings = true can be changed by email: reply to any of its
+emails with lines like "steal 850" or "airlines Korean Air" (see SETTINGS BY EMAIL).
+
   python hyperwatch.py             normal run
   python hyperwatch.py --dry-run   search and print only; no email, nothing saved
 """
@@ -24,6 +27,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import email
+import email.policy
+import imaplib
 import json
 import os
 import random
@@ -39,8 +46,9 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, parseaddr
 from html import escape
+from urllib.parse import quote
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -80,6 +88,10 @@ WATCH_DEFAULTS = {
     "prefer_margin": 50,      # a round trip using other airports only alerts if it's this much cheaper
     "email_to_secret": None,  # e.g. "EMAIL_TO_KOREA": this watch's emails go to the address(es) in that
                               # GitHub secret instead of EMAIL_TO (falls back to EMAIL_TO while it's empty)
+    "airlines": [],           # only these airlines, e.g. ["Korean Air", "Asiana"]; empty = any airline
+    "avoid_airlines": [],     # never these airlines
+    "paused": False,          # true = this watch skips its checks and sends nothing
+    "email_settings": False,  # true = whoever gets this watch's emails can change it by email (see SETTINGS BY EMAIL)
 }
 WATCH_REQUIRED = ("name", "origins", "destinations", "depart_between", "return_between")
 AIRPORT_NAMES = {
@@ -169,7 +181,9 @@ def slug(text):
     return "-".join("".join(c if c.isalnum() else " " for c in text.lower()).split())
 
 
-def load_config(path=None):
+def load_config(path=None, overrides=None, strict=False):
+    """overrides: {watch id: {option: value}} changed by email (only for watches with email_settings).
+    strict: raise when those don't fit, instead of ignoring them."""
     path = path or CONFIG_PATH
     try:
         with open(path, "rb") as f:
@@ -198,6 +212,35 @@ def load_config(path=None):
 
     watches = []
     for n, w in enumerate(raw.get("watch", []), 1):
+        extra = (overrides or {}).get(slug(str(w.get("name", "")))) if w.get("email_settings") else None
+        if extra:
+            try:
+                watch = check_watch({**w, **extra}, n, settings)
+            except ConfigError as e:
+                if strict:
+                    raise
+                print(f"! Ignoring the emailed settings for \"{w.get('name')}\" ({e})")
+                watch = check_watch(w, n, settings)
+            watch["changed_by_email"] = sorted(extra)
+        else:
+            watch = check_watch(w, n, settings)
+        if watch["id"] in {x["id"] for x in watches}:
+            raise ConfigError(f'two watches are named "{w["name"]}"')
+        watches.append(watch)
+    if not watches:
+        raise ConfigError("no [[watch]] block yet")
+    return settings, watches
+
+
+def _names(value, where):
+    if not (isinstance(value, list) and all(isinstance(a, str) and a.strip() for a in value)):
+        raise ConfigError(f'{where} should be a list of airline names like ["Korean Air", "Asiana"]')
+    return [a.strip() for a in value]
+
+
+def check_watch(w, n, settings):
+    """One [[watch]] block, checked and filled in with defaults."""
+    if True:
         where = f"Watch #{n}" + (f' "{w["name"]}"' if w.get("name") else "")
         unknown = sorted(set(w) - set(WATCH_DEFAULTS) - set(WATCH_REQUIRED))
         if unknown:
@@ -245,12 +288,12 @@ def load_config(path=None):
             raise ConfigError(f'{where} email_to_secret should be a secret name like "EMAIL_TO_KOREA"')
         watch["summary_at"] = _moments(watch["summary_at"], f"{where} summary_at", settings["tz"])
         watch["note"] = str(watch["note"]).strip()
-        if watch["id"] in {x["id"] for x in watches}:
-            raise ConfigError(f'two watches are named "{w["name"]}"')
-        watches.append(watch)
-    if not watches:
-        raise ConfigError("no [[watch]] block yet")
-    return settings, watches
+        watch["airlines"] = _names(watch["airlines"], f"{where} airlines")
+        watch["avoid_airlines"] = _names(watch["avoid_airlines"], f"{where} avoid_airlines")
+        for key in ("paused", "email_settings"):
+            if not isinstance(watch[key], bool):
+                raise ConfigError(f"{where} {key} should be true or false")
+    return watch
 
 
 # ─────────────────────── asking Google Flights ───────────────────────
@@ -381,10 +424,24 @@ def price_history(payload):
         return None
 
 
+def _same_airline(name, wanted):
+    a, b = name.lower().strip(), wanted.lower().strip()
+    return a == b or (len(b) >= 3 and (b in a or a in b))
+
+
+def airlines_ok(o, watch):
+    """Every airline on the trip is one of the watch's airlines (if it names any), and none is avoided."""
+    names = o.get("airlines") or []
+    if watch.get("airlines") and not (names and all(any(_same_airline(n, w) for w in watch["airlines"]) for n in names)):
+        return False
+    return not any(_same_airline(n, w) for n in names for w in watch.get("avoid_airlines") or [])
+
+
 def summarize(payload, watch, direction):
     """The cheapest sensible itinerary, the cheapest nonstop, and the cheapest into the main airport."""
     allowed = [o for o in options(payload)
-               if o["stops"] <= watch["max_stops"] and o["minutes"] <= watch["max_hours"] * 60]
+               if o["stops"] <= watch["max_stops"] and o["minutes"] <= watch["max_hours"] * 60
+               and airlines_ok(o, watch)]
     rank = lambda o: (o["price"], o["stops"], o["minutes"])  # noqa: E731
     best = min(allowed, key=rank, default=None)
     nonstop = min((o for o in allowed if o["stops"] == 0), key=rank, default=None)
@@ -583,13 +640,15 @@ def baseline(rec):
     return (rec.get("bases") or {}).get(pair_of(rec["best"])) or {}
 
 
-def refresh_baselines(watch, memory, out_days, now, settings, fetch, deadline):
+def refresh_baselines(watch, memory, out_days, now, settings, fetch, deadline, back_days=()):
     """About once a day per travel day, read Google's 60-day price history for that day's
-    cheapest airport pair. -> (how many were read, how many were due)"""
+    cheapest airport pair. back_days: also for these trips home (used to suggest a steal price).
+    -> (how many were read, how many were due)"""
     stale = now - timedelta(hours=BASELINE_HOURS)
     todo = []
-    for d in out_days:
-        rec = memory.get("days", {}).get(f"out|{d.isoformat()}")
+    for key in [f"out|{d.isoformat()}" for d in out_days] + [f"back|{d.isoformat()}" for d in back_days]:
+        rec = memory.get("days", {}).get(key)
+        d = date.fromisoformat(key.split("|")[1])
         if not fresh(rec, now):
             continue
         bases = rec.setdefault("bases", {})
@@ -806,7 +865,7 @@ FINE_PRINT = ("The lowest fares are usually basic economy, so a carry-on or chec
               "extra. Fares move fast: confirm the price before you book.")
 
 
-def steal_email(watch, steals, now, tz):
+def steal_email(watch, steals, now, tz, memory=None, out_days=()):
     """-> (subject, text, html) for one email covering every new steal."""
     top = steals[0]
     o = top["best"]
@@ -863,6 +922,10 @@ def steal_email(watch, steals, now, tz):
             for s in rest) + "."
         text += [line, ""]
         html.append(f"<p>{escape(line)}</p>")
+    if watch["email_settings"]:
+        more_text, more_html = settings_block(watch, memory or {}, list(out_days), now)
+        text += more_text + [""]
+        html.append(more_html)
     foot = f"Checked {local_str(now, tz)}. {FINE_PRINT}"
     text.append(foot)
     html.append(f'<p style="{MUTED}">{escape(foot)}</p></div>')
@@ -873,12 +936,22 @@ def table_url(repo):
     return f"https://github.com/{repo}/blob/hyperwatch-data/latest.md" if repo else ""
 
 
+def airline_scope(watch):
+    if watch.get("airlines"):
+        words = "only " + ", ".join(watch["airlines"])
+    else:
+        words = "any airline"
+    if watch.get("avoid_airlines"):
+        words += ", never " + ", ".join(watch["avoid_airlines"])
+    return words
+
+
 def scope_text(watch, out_days, back_days):
     which = "every day" if not watch["depart_days"] else "every " + "/".join(watch["depart_days"])
     home = f" on {'/'.join(watch['return_days'])}" if watch["return_days"] else ""
     lo, hi = watch["nights"]
     places = f"{'/'.join(watch['origins'])} to {'/'.join(watch['destinations'])}"
-    return (f"It prices {which} from {day_str(out_days[0])} to {day_str(out_days[-1])} ({places}, any airline), "
+    return (f"It prices {which} from {day_str(out_days[0])} to {day_str(out_days[-1])} ({places}, {airline_scope(watch)}), "
             f"plus trips home{home} through {day_str(back_days[-1])}, for trips of {lo:g} to {hi:g} nights.")
 
 
@@ -932,6 +1005,10 @@ def overview_email(kind, watch, memory, out_days, back_days, now, tz, repo):
                 f"You'll get an alert for</div>"
                 + "".join(f'<div style="margin:4px 0">• {escape(r)}</div>' for r in rules_text(watch))
                 + "</div>")
+    if watch["email_settings"]:
+        more_text, more_html = settings_block(watch, memory, out_days, now)
+        text += more_text
+        html.append(more_html)
     foot = f"Sent {local_str(now, tz)}. {FINE_PRINT}"
     text += ["", foot]
     html.append(f'<p style="{MUTED}">{escape(foot)}')
@@ -956,6 +1033,9 @@ def latest_markdown(watches, state, now, tz):
             continue
         if stage == "early":
             out += [f"## {watch['name']}", "", f"Starts {day_str(watch['active_from'])}.", ""]
+            continue
+        if watch["paused"]:
+            out += [f"## {watch['name']}", "", "Paused.", ""]
             continue
         memory = state.get("watches", {}).get(watch["id"], {})
         out_days, back_days = window_days(watch, today)
@@ -1026,11 +1106,14 @@ def watch_recipients(watch):
     return to or None
 
 
-def send_email(subject, text, html, to=None):
+def send_email(subject, text, html, to=None, in_reply_to=None):
     sender, password, default_to = smtp_settings()
     to = to or default_to
     msg = EmailMessage()
     msg["Subject"] = subject
+    msg["X-Hyper-Watch"] = "1"  # so the settings reader never mistakes our own mail for a reply
+    if in_reply_to:
+        msg["In-Reply-To"] = msg["References"] = in_reply_to
     msg["From"] = formataddr(("Flight Watch", sender))
     msg["To"] = ", ".join(to)
     msg.set_content(text)
@@ -1053,6 +1136,449 @@ def send_email(subject, text, html, to=None):
         except (smtplib.SMTPException, OSError) as e:
             problem = e
     raise problem
+
+
+# ─────────────────────────── settings by email ───────────────────────────
+# On a watch with email_settings = true, whoever gets its emails can change it by
+# replying (or writing to the address the alerts come from) with lines like
+# "steal 850" or "airlines Korean Air, Asiana". Each check reads the mailbox the
+# alerts are sent from (same Gmail app password, over IMAP), applies what it
+# understood, saves it in state.json under "by_email", and answers with the
+# watch's settings as they now stand. Only mail that Gmail itself verified as
+# coming from one of the watch's own addresses (or EMAIL_TO) is acted on.
+
+NAMED_PLACES = {"nyc": ["EWR", "JFK", "LGA"], "new york": ["EWR", "JFK", "LGA"],
+                "seoul": ["ICN", "GMP"], "korea": ["ICN", "GMP"]}
+OUR_SUBJECT_STARTS = ("✈️", "🚨", "✅", "⚠️", "⏸️", "ℹ️", "[TEST]")
+MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+SETTINGS_HELP = [
+    ("steal 850", "alert me when a round trip is $850 or less (steal off to stop)"),
+    ("one way steal 450", "alert me when a one-way out is $450 or less"),
+    ("airlines Korean Air, Asiana", "only watch these airlines (airlines any to undo)"),
+    ("avoid Spirit", "never show this airline (avoid none to undo)"),
+    ("dates Jan 21 to Jan 31", "the trip: the day out and the day back"),
+    ("leave Jan 20 to Jan 22", "any day out in this range (return works the same way)"),
+    ("from EWR, JFK", "home airports (to ICN works the same way; nyc and seoul work too)"),
+    ("nonstop only", "or stops 1 to allow one stop"),
+    ("max hours 20", "skip trips longer than this, each way"),
+    ("drop alerts off", "turn off the unusual-drop alerts (on to turn back on)"),
+    ("prices", "send me where prices stand right now"),
+    ("pause", "stop checking and emailing (resume to start again)"),
+    ("reset", "go back to the original settings"),
+]
+
+
+def _day_from(text, today, like=None):
+    """"Jan 21", "January 21, 2027", "21 Jan", "1/21", "2027-01-21", or "22" after like=Jan 20.
+    A date without a year is the next one on or after today."""
+    t = text.strip().strip(".,").lower()
+    t = re.sub(r"^(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+", "", t)
+    try:
+        return date.fromisoformat(t)
+    except ValueError:
+        pass
+    year = None
+    m = re.search(r",?\s*(20\d\d)$", t)
+    if m:
+        year, t = int(m.group(1)), t[:m.start()].strip()
+    month = day = None
+    if m := re.fullmatch(r"([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?", t):
+        month, day = MONTHS.get(m.group(1)), int(m.group(2))
+    elif m := re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3})[a-z]*", t):
+        month, day = MONTHS.get(m.group(2)), int(m.group(1))
+    elif m := re.fullmatch(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", t):
+        month, day = int(m.group(1)), int(m.group(2))
+        if m.group(3):
+            year = int(m.group(3)) + (2000 if len(m.group(3)) == 2 else 0)
+    elif like and (m := re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)?", t)):
+        month, day, year = like.month, int(m.group(1)), year or like.year
+    if not month:
+        raise ValueError(f'"{text.strip()}" isn\'t a date I can read (try "Jan 21")')
+    for y in ([year] if year else [today.year, today.year + 1]):
+        try:
+            d = date(y, month, day)
+        except ValueError:
+            raise ValueError(f'"{text.strip()}" isn\'t a real date') from None
+        if year or d >= today:
+            return d
+    return d
+
+
+def _range_from(text, today):
+    parts = re.split(r"\s+(?:to|through|thru|until|till|and)\s+|\s*[–—]\s*|\s+-\s+|(?<=\d)-(?=\d|[a-z])", text.strip(),
+                     maxsplit=1, flags=re.I)
+    first = _day_from(parts[0], today)
+    last = _day_from(parts[1], today, like=first) if len(parts) > 1 else first
+    if last < first:
+        raise ValueError(f'"{text.strip()}" ends before it starts')
+    return first, last
+
+
+def _airport_list(text):
+    out = []
+    for part in re.split(r"\s*(?:,|/|;|\band\b|\s)\s*", text.strip(), flags=re.I):
+        if not part:
+            continue
+        if part.lower() in NAMED_PLACES:
+            out += NAMED_PLACES[part.lower()]
+        elif re.fullmatch(r"[A-Za-z]{3}", part):
+            out.append(part.upper())
+        else:
+            raise ValueError(f'"{part}" isn\'t a 3-letter airport code')
+    if not out:
+        raise ValueError("no airports given")
+    return list(dict.fromkeys(out))
+
+
+def _airline_list(text):
+    if text.strip().lower() in ("any", "all", "none", "clear", "off", "no preference"):
+        return []
+    return [a.strip().strip(".") for a in re.split(r"\s*(?:,|;|/|\band\b|\bor\b)\s*", text, flags=re.I) if a.strip(" .")]
+
+
+def _dollars(text):
+    m = re.fullmatch(r"\$?\s*([\d,]+)(?:\.\d\d)?(?:\s*dollars)?", text.strip())
+    if not m:
+        raise ValueError(f'"{text.strip()}" isn\'t a dollar amount like 850')
+    return int(m.group(1).replace(",", ""))
+
+
+def reply_lines(msg):
+    """The lines someone typed in a reply: the plain-text part, stopping at the quoted email."""
+    try:
+        part = msg.get_body(preferencelist=("plain", "html"))
+        body = part.get_content() if part else ""
+        if part and part.get_content_type() == "text/html":
+            body = re.sub(r"<(?:br|/p|/div)[^>]*>", "\n", body, flags=re.I)
+            body = re.sub(r"<[^>]+>", "", body)
+    except Exception:
+        body = ""
+    lines = []
+    raw = body.replace("\r", "").split("\n")
+    for i, line in enumerate(raw):
+        s = line.strip()
+        ahead = " ".join(x.strip() for x in raw[i:i + 3])
+        if (s.startswith(">") or re.match(r"^-+\s*(?:original message|forwarded message)", s, re.I)
+                or re.match(r"^(?:from|sent):\s", s, re.I)
+                or (re.match(r"^on\s", s, re.I) and re.search(r"\bwrote:", ahead, re.I))
+                or s in ("--", "-- ")):
+            break
+        if s:
+            lines.append(s)
+    return lines[:30]
+
+
+def parse_settings(lines, today):
+    """-> (changes {option: value}, flags {"prices", "reset", "show"}, lines not understood, problems)"""
+    changes, flags, unknown, problems = {}, set(), [], []
+    for original in lines:
+        line = re.sub(r"^[\s\-*•·]+", "", original).strip().rstrip(".!")
+        low = line.lower()
+        m = None
+        try:
+            if re.fullmatch(r"(?:show |my |current )?(?:settings|options|help|menu|\?)", low):
+                flags.add("show")
+            elif re.fullmatch(r"(?:send )?(?:prices?|price check|summary|status|update|where (?:do )?prices stand)(?: now)?", low):
+                flags.add("prices")
+            elif re.fullmatch(r"reset(?: settings)?|(?:back to |use )?(?:the )?(?:defaults?|original settings)", low):
+                flags.add("reset")
+            elif re.fullmatch(r"pause(?: alerts| watching| emails)?|stop(?: alerts| watching| emails)?", low):
+                changes["paused"] = True
+            elif re.fullmatch(r"resume|unpause|restart|start(?: again)?|(?:turn )?(?:alerts )?(?:back )?on", low):
+                changes["paused"] = False
+            elif m := re.fullmatch(r"one[- ]?way steal(?: price)?(?: at| to| is|:|=)?\s*(.+)", low):
+                changes["steal_one_way"] = None if m.group(1) in ("off", "none", "no") else _dollars(m.group(1))
+            elif m := re.fullmatch(r"(?:round[- ]?trip )?steal(?: price)?(?: at| to| is|:|=)?\s*(.+)", low):
+                changes["steal_round_trip"] = None if m.group(1) in ("off", "none", "no") else _dollars(m.group(1))
+            elif m := re.fullmatch(r"(?:only |preferred |prefer )?airlines?(?: only)?\s*[:=]?\s+(.+)", line, re.I):
+                changes["airlines"] = _airline_list(m.group(1))
+            elif m := re.fullmatch(r"(?:avoid|skip|block|never)(?: airlines?)?\s*[:=]?\s+(.+)", line, re.I):
+                changes["avoid_airlines"] = _airline_list(m.group(1))
+            elif m := re.fullmatch(r"(?:dates?|trip|flights?)\s*[:=]?\s+(.+)", low):
+                d_out, d_back = _range_from(m.group(1), today)
+                if d_back == d_out:
+                    raise ValueError("give the day out and the day back, like dates Jan 21 to Jan 31")
+                changes["depart_between"], changes["return_between"] = [d_out.isoformat()] * 2, [d_back.isoformat()] * 2
+            elif m := re.fullmatch(r"(?:leave|leaving|depart|departing|departure|out|go|going|outbound)"
+                                   r"(?: on| between| dates?| days?)?\s*[:=]?\s+(.+)", low):
+                changes["depart_between"] = [d.isoformat() for d in _range_from(m.group(1), today)]
+            elif m := re.fullmatch(r"(?:return|returning|back|come back|coming back|home|inbound)"
+                                   r"(?: on| between| dates?| days?)?\s*[:=]?\s+(.+)", low):
+                changes["return_between"] = [d.isoformat() for d in _range_from(m.group(1), today)]
+            elif m := re.fullmatch(r"(?:from|home airports?|origins?)\s*[:=]?\s+(.+)", low):
+                changes["origins"] = _airport_list(m.group(1))
+            elif m := re.fullmatch(r"(?:to|destinations?|going to)\s*[:=]?\s+(.+)", low):
+                changes["destinations"] = _airport_list(m.group(1))
+            elif re.fullmatch(r"(?:nonstops?|direct)(?: only| flights only)?|no stops|0 stops", low):
+                changes["max_stops"] = 0
+            elif m := re.fullmatch(r"(?:max )?stops?\s*[:=]?\s*(\d)|(?:up to |max )?(\d) stops?(?: max)?", low):
+                changes["max_stops"] = int(m.group(1) or m.group(2))
+            elif m := re.fullmatch(r"(?:max(?:imum)? )?(?:hours|travel time|flight time|trip length)\s*[:=]?\s*(\d+)(?:\s*h(?:ours?|rs?)?)?"
+                                   r"|max(?:imum)? (\d+)\s*h(?:ours?|rs?)?", low):
+                changes["max_hours"] = int(m.group(1) or m.group(2))
+            elif m := re.fullmatch(r"(?:price )?drop(?:s)?(?: alerts?)?\s*[:=]?\s*(on|off)", low):
+                on = m.group(1) == "on"
+                changes["under_60_day_low_percent"] = WATCH_DEFAULTS["under_60_day_low_percent"] if on else 0
+                changes["sudden_drop_percent"] = WATCH_DEFAULTS["sudden_drop_percent"] if on else 0
+            elif re.search(r"\d", low) or len(low.split()) <= 4:
+                unknown.append(original.strip())
+        except ValueError as e:
+            problems.append(f"{original.strip()}: {e}")
+    return changes, flags, unknown[:5], problems
+
+
+def mail_is_genuine(msg, address, our_address):
+    """Gmail's own verdict, from the Authentication-Results header it puts on top."""
+    domain = address.rsplit("@", 1)[-1].lower()
+    for header in msg.get_all("Authentication-Results") or []:
+        h = str(header).lower()
+        if not h.strip().startswith("mx.google.com"):
+            continue  # anything else could have been written by the sender
+        return bool(re.search(r"\bdmarc=pass\b.*header\.from=" + re.escape(domain) + r"\b", h, re.S)
+                    or re.search(r"\bdkim=pass header\.i=@" + re.escape(domain) + r"\b", h))
+    # no verdict at all: only mail that never left this mailbox (sent to itself)
+    return address == our_address and not msg.get_all("Received")
+
+
+def nights_for(depart, back):
+    (d1, d2), (r1, r2) = depart, back
+    lo, hi = max(1, (r1 - d2).days), (r2 - d1).days
+    if hi < 1:
+        raise ConfigError("the day back has to be after the day out")
+    return [lo, max(lo, hi)]
+
+
+def suggested_steal(watch, memory, out_days, now):
+    """A round-trip price worth jumping on, from Google's last 60 days of prices for the
+    cheapest trip right now: cheaper than on 3 of every 4 of those days.
+    -> {"price", "typical", "low"} or None while the histories are still loading"""
+    trips = best_round_trips(watch, memory, out_days, now, count=1)
+    if not trips:
+        return None
+    _, d_out, d_back, _, _ = trips[0]
+    days = memory.get("days", {})
+    a, b = baseline(days.get(f"out|{d_out.isoformat()}")), baseline(days.get(f"back|{d_back.isoformat()}"))
+    if not (a.get("p25") and b.get("p25")):
+        return None
+    return {"price": int((a["p25"] + b["p25"]) // 10 * 10), "typical": a["median"] + b["median"],
+            "low": a["low"] + b["low"], "out": d_out, "back": d_back}
+
+
+def current_settings(watch):
+    """The watch's settings as plain lines, for the email."""
+    (d1, d2), (r1, r2) = watch["depart"], watch["back"]
+    span = lambda a, b: day_str(a) if a == b else f"{day_str(a)} to {day_str(b)}"  # noqa: E731
+    stops = "nonstop only" if watch["max_stops"] == 0 else f"up to {watch['max_stops']} stop" + (
+        "s" if watch["max_stops"] > 1 else "")
+    drops = watch["under_60_day_low_percent"] or watch["sudden_drop_percent"]
+    return [
+        f"Trip: out {span(d1, d2)}, back {span(r1, r2)}",
+        f"Airports: from {', '.join(watch['origins'])} to {', '.join(watch['destinations'])}",
+        "Steal price (round trip): " + (money(watch["steal_round_trip"]) if watch["steal_round_trip"] else "not set"),
+        "Steal price (one way out): " + (money(watch["steal_one_way"]) if watch["steal_one_way"] else "not set"),
+        f"Airlines: {airline_scope(watch)}",
+        f"Stops: {stops}, at most {watch['max_hours']:g} hours each way",
+        "Unusual-drop alerts: " + ("on" if drops else "off"),
+        *(["Paused: yes, nothing is being checked"] if watch["paused"] else []),
+    ]
+
+
+def settings_block(watch, memory, out_days, now):
+    """-> (text lines, html) for the "change your settings" part of a watch's emails."""
+    smtp = smtp_settings()
+    sender = smtp[0] if smtp else ""
+    tip = suggested_steal(watch, memory, out_days, now) if out_days else None
+    text = ["", "Your settings:"] + ["  " + x for x in current_settings(watch)]
+    html = [f'<div style="{CARD}"><div style="font-weight:600;margin-bottom:6px">Your settings</div>'
+            + "".join(f'<div style="margin:3px 0">{escape(x)}</div>' for x in current_settings(watch))]
+    if tip:
+        line = (f"Suggested steal price: {money(tip['price'])} round trip. Over the past 60 days these flights "
+                f"usually cost about {money(tip['typical'])} together and were as low as {money(tip['low'])}, "
+                f"so {money(tip['price'])} or less is cheaper than on 3 of every 4 days.")
+        text += ["", line]
+        html.append(f'<div style="margin-top:8px;{GOOD}">{escape(line)}</div>')
+    elif out_days:
+        line = "A suggested steal price comes once the 60-day price history for both flights has loaded."
+        text += ["", line]
+        html.append(f'<div style="margin-top:8px;{MUTED}">{escape(line)}</div>')
+    how = ("To change anything, reply to this email with one setting per line. For example:")
+    text += ["", how] + [f"  {cmd}  -> {what}" for cmd, what in SETTINGS_HELP]
+    html.append(f'<div style="margin-top:10px">{escape(how)}</div>'
+                + "".join(f'<div style="margin:3px 0"><code>{escape(cmd)}</code> '
+                          f'<span style="{MUTED}">{escape(what)}</span></div>' for cmd, what in SETTINGS_HELP))
+    if sender:
+        subject = f"Settings: {watch['name']}"
+        mail = lambda body: f"mailto:{sender}?subject={quote(subject)}&body={quote(body)}"  # noqa: E731
+        buttons = []
+        if tip:
+            buttons.append((f"Use {money(tip['price'])} steal price", mail(f"steal {tip['price']}")))
+        buttons += [("Send prices now", mail("prices")),
+                    ("Pause" if not watch["paused"] else "Resume", mail("pause" if not watch["paused"] else "resume")),
+                    ("Change settings", mail("steal \nairlines \ndates "))]
+        html.append('<div style="margin-top:12px">' + " ".join(
+            f'<a href="{escape(href)}" style="{BUTTON};margin:0 6px 6px 0">{escape(label)}</a>'
+            for label, href in buttons) + "</div>")
+        text.append("Buttons in this email open a ready-made reply; just press send.")
+    html.append("</div>")
+    return text, "".join(html)
+
+
+def answer_settings_mail(watch, state, now, settings, to, msg_id, said, problems, unknown, notes=()):
+    """The reply after a settings email: what changed, then where everything stands."""
+    memory = state.get("watches", {}).get(watch["id"], {})
+    out_days, _ = window_days(watch, now.astimezone(settings["tz"]).date())
+    if problems:
+        title = f"⚠️ Some of that didn't work: {watch['name']}"
+    elif said:
+        title = f"✅ Settings updated: {watch['name']}"
+    else:
+        title = f"ℹ️ Your settings: {watch['name']}"
+    paras = []
+    if said:
+        paras.append("Changed: " + "; ".join(said) + ". The next check, within about 5 minutes, uses them.")
+    for p in problems:
+        paras.append("Couldn't use " + p)
+    if unknown:
+        paras.append("I didn't understand: " + "; ".join(f'"{u}"' for u in unknown) + ".")
+    paras += list(notes)
+    if not (said or problems or unknown):
+        paras.append("Here's how this watch is set up.")
+    text_lines, block = settings_block(watch, memory, out_days, now)
+    text = "\n\n".join(paras) + "\n" + "\n".join(text_lines)
+    html = (f'<div style="{FONT}">' + "".join(f"<p>{escape(p)}</p>" for p in paras) + block + "</div>")
+    send_email(title, text, html, to=[to], in_reply_to=msg_id)
+
+
+def describe(changes):
+    words = []
+    for key, value in changes.items():
+        if key == "steal_round_trip":
+            words.append(f"round-trip steal price {money(value)}" if value else "round-trip steal price off")
+        elif key == "steal_one_way":
+            words.append(f"one-way steal price {money(value)}" if value else "one-way steal price off")
+        elif key == "airlines":
+            words.append("airlines: only " + ", ".join(value) if value else "airlines: any")
+        elif key == "avoid_airlines":
+            words.append("never: " + ", ".join(value) if value else "no airlines avoided")
+        elif key in ("depart_between", "return_between"):
+            a, b = (date.fromisoformat(x) for x in value)
+            words.append(("out " if key == "depart_between" else "back ") + (day_str(a) if a == b else f"{day_str(a)} to {day_str(b)}"))
+        elif key in ("origins", "destinations"):
+            words.append(("from " if key == "origins" else "to ") + ", ".join(value))
+        elif key == "max_stops":
+            words.append("nonstop only" if value == 0 else f"up to {value} stop" + ("s" if value > 1 else ""))
+        elif key == "max_hours":
+            words.append(f"at most {value} hours each way")
+        elif key == "under_60_day_low_percent":
+            words.append("unusual-drop alerts " + ("on" if value else "off"))
+        elif key == "paused":
+            words.append("paused" if value else "resumed")
+    return words
+
+
+def check_settings_mail(watches, state, now, settings):
+    """Read new settings emails and apply them. -> ids of watches asked to send prices now"""
+    able = [w for w in watches if w["email_settings"]]
+    smtp = smtp_settings()
+    if not (able and smtp):
+        return set()
+    sender, password, default_to = smtp
+    wanted_prices = set()
+    try:
+        box = imaplib.IMAP4_SSL(os.environ.get("IMAP_HOST", "").strip() or "imap.gmail.com", 993, timeout=30)
+        box.login(sender, password)
+    except Exception as e:
+        print(f"! Couldn't open the mailbox for settings emails ({type(e).__name__}: {str(e)[:150]})")
+        return set()
+    try:
+        box.select("INBOX")
+        since = (now - timedelta(days=3)).strftime("%d-%b-%Y")
+        _, found = box.search(None, "UNSEEN", "SINCE", since)
+        for num in (found[0].split() if found and found[0] else [])[-25:]:
+            _, parts = box.fetch(num, "(BODY.PEEK[])")
+            raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
+            if not raw:
+                continue
+            msg = email.message_from_bytes(raw, policy=email.policy.default)
+            address = parseaddr(str(msg.get("From", "")))[1].strip().lower()
+            subject = str(msg.get("Subject", "")).strip()
+            if msg.get("X-Hyper-Watch") or (subject.startswith(OUR_SUBJECT_STARTS)):
+                continue  # one of our own emails
+            def allowed(w):
+                return address in {a.lower() for a in (watch_recipients(w) or []) + default_to}
+            mine = [w for w in able if allowed(w)]
+            if not mine:
+                continue  # not from anyone a watch writes to: leave it alone
+            box.store(num, "+FLAGS", "\\Seen")
+            if not mail_is_genuine(msg, address, sender.lower()):
+                print("! A settings email failed Gmail's sender check; ignored")
+                continue
+            flat = re.sub(r"\W+", " ", subject.lower())
+            named = [w for w in mine if re.sub(r"\W+", " ", w["name"].lower()).strip() in flat]
+            if len(named) == 1 or len(mine) == 1:
+                watch = (named or mine)[0]
+            else:
+                send_email("ℹ️ Which watch?", "Reply to an email from the watch you want to change, so I know "
+                           "which one you mean: " + "; ".join(w["name"] for w in mine) + ".",
+                           "<p>Reply to an email from the watch you want to change, so I know which one you mean: "
+                           + escape("; ".join(w["name"] for w in mine)) + ".</p>", to=[address],
+                           in_reply_to=str(msg.get("Message-ID", "")) or None)
+                continue
+            handle_settings_mail(watch, reply_lines(msg), state, now, settings, address,
+                                 str(msg.get("Message-ID", "")) or None, wanted_prices)
+    except Exception as e:
+        traceback.print_exc()
+        print(f"! Settings emails: {type(e).__name__}: {str(e)[:150]}")
+    finally:
+        with contextlib.suppress(Exception):
+            box.logout()
+    return wanted_prices
+
+
+def handle_settings_mail(watch, lines, state, now, settings, address, msg_id, wanted_prices):
+    today = now.astimezone(settings["tz"]).date()
+    changes, flags, unknown, problems = parse_settings(lines, today)
+    store = state.setdefault("by_email", {})
+    before = {} if "reset" in flags else dict(store.get(watch["id"], {}))
+    candidate = {**before, **changes}
+    said = (["back to the original settings"] if "reset" in flags else []) + describe(changes)
+    if "depart_between" in candidate or "return_between" in candidate:
+        dep = [date.fromisoformat(x) for x in candidate["depart_between"]] if "depart_between" in candidate else list(watch["depart"])
+        ret = [date.fromisoformat(x) for x in candidate["return_between"]] if "return_between" in candidate else list(watch["back"])
+        try:
+            if any(not today < d <= today + timedelta(days=330) for d in dep + ret):
+                raise ConfigError("Google Flights only shows flights from tomorrow to about 11 months ahead")
+            candidate["nights"] = nights_for(dep, ret)
+        except ConfigError as e:
+            problems.append(f"those dates: {e}")
+            candidate = before
+            said = []
+    try:
+        _, checked = load_config(overrides={watch["id"]: candidate}, strict=True)
+        updated = next(w for w in checked if w["id"] == watch["id"])
+    except ConfigError as e:
+        problems.append(f"that change: {str(e).split(': ', 1)[-1]}")
+        updated, said = watch, []
+    else:
+        if candidate:
+            store[watch["id"]] = candidate
+        else:
+            store.pop(watch["id"], None)
+        if said:
+            log = state.setdefault("by_email_log", [])
+            log.append({"at": iso(now), "watch": watch["id"], "changed": said})
+            del log[:-30]
+            print(f"✉️ Settings changed by email for {watch['name']}: {'; '.join(said)}")
+    notes = []
+    if "prices" in flags:
+        wanted_prices.add(watch["id"])
+        notes.append("Where prices stand right now is on its way in a separate email.")
+    try:
+        answer_settings_mail(updated, state, now, settings, address, msg_id, said, problems, unknown, notes)
+        print(f"📧 Answered a settings email for {watch['name']}")
+    except Exception as e:
+        print(f"✗ Couldn't answer the settings email ({type(e).__name__}: {str(e)[:150]})")
 
 
 def to_markdown(text):
@@ -1206,6 +1732,9 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
         print(f"\n{watch['name']}: " + (f"starts {day_str(watch['active_from'])}" if stage == "early"
                                         else f"ended {day_str(watch['active_until'])}"))
         return 0, 0, stage == "done"
+    if watch["paused"]:
+        print(f"\n{watch['name']}: paused by email (reply \"resume\" to start it again)")
+        return 0, 0, False
     memory = state.setdefault("watches", {}).setdefault(watch["id"], {})
     forget_past(memory, today)
     tasks, out_days, back_days = plan(watch, memory, today, now, settings)
@@ -1223,7 +1752,8 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
     deadline = started + settings["budget_seconds"]
     results = sweep(tasks, watch, settings, fetch, deadline)
     ok = remember(memory, results, now)
-    read, due = refresh_baselines(watch, memory, out_days, now, settings, fetch, deadline)
+    read, due = refresh_baselines(watch, memory, out_days, now, settings, fetch, deadline,
+                                  back_days if watch["email_settings"] else ())
     just_checked = {f"{d}|{day.isoformat()}" for (d, day), summary, _ in results if summary is not None}
     problems = {}
     for _, summary, problem in results:
@@ -1267,7 +1797,7 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
             print(f"  ✗ {day_str(s['day'])} {money(s['price'])} was gone on a second look; not alerting")
         else:
             confirmed.append(s)
-    if confirmed and say(*steal_email(watch, confirmed, now, tz)):
+    if confirmed and say(*steal_email(watch, confirmed, now, tz, memory, out_days)):
         for s in confirmed:
             memory.setdefault("alerts", {})[s["day"].isoformat()] = {
                 "price": s["price"], "total": s["total"], "at": iso(now)}
@@ -1339,10 +1869,19 @@ def run(args, fetch, now):
         switch_off()
         return 0
 
+    asked = set()
+    if not args.dry_run:
+        asked = check_settings_mail(watches, state, now, settings)
+    try:
+        settings, watches = load_config(overrides=state.get("by_email"))
+    except ConfigError as e:
+        return report_problem(f"hyperwatch.toml problem: {e}", args.dry_run)
+
     ok = tried = 0
     all_over = True
     for watch in watches:
-        w_ok, w_tried, over = run_watch(watch, settings, state, now, args.dry_run, fetch, args.summary_now)
+        w_ok, w_tried, over = run_watch(watch, settings, state, now, args.dry_run, fetch,
+                                        args.summary_now or watch["id"] in asked)
         ok, tried, all_over = ok + w_ok, tried + w_tried, all_over and over
     if args.dry_run:
         print("\n(dry run: no email sent, nothing saved)")

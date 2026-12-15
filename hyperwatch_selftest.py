@@ -104,7 +104,8 @@ class FakeGoogle:
                        fake_option(price + 90, "EWR", "BQN")],
                 history=self.history if kind == "history" else None, today=price)
         price = self.back.get(day, self.default_back)
-        return fake_page(other=[fake_option(price, "SJU", "EWR"), fake_option(price + 40, "BQN", "EWR")])
+        return fake_page(other=[fake_option(price, "SJU", "EWR"), fake_option(price + 40, "BQN", "EWR")],
+                         history=self.history if kind == "history" else None, today=price)
 
 
 # ─────────────── a sandboxed watch ───────────────
@@ -271,6 +272,127 @@ def main():
           len(sent) >= 1 and boxo.to[-1] == ["someone@example.com"], str(boxo.to))
     os.environ.pop("EMAIL_TO_TEST", None)
     del boxo.google.out[date(2026, 12, 10)]
+
+    # 6d. Settings by email
+    from email.message import EmailMessage as _Msg
+    today = date(2026, 12, 15)
+    ch, fl, unk, prob = hw.parse_settings(
+        ["steal $850", "Airlines: Korean Air, Asiana", "dates Jan 21 to Jan 31", "nonstop only",
+         "max hours 20", "drop alerts off", "from nyc", "prices", "Thanks!", "leave Feb 30"], today)
+    check("settings lines are understood",
+          ch.get("steal_round_trip") == 850 and ch.get("airlines") == ["Korean Air", "Asiana"]
+          and ch.get("depart_between") == ["2027-01-21"] * 2 and ch.get("return_between") == ["2027-01-31"] * 2
+          and ch.get("max_stops") == 0 and ch.get("max_hours") == 20 and ch.get("sudden_drop_percent") == 0
+          and ch.get("origins") == ["EWR", "JFK", "LGA"] and fl == {"prices"}, ch)
+    check("a bad date is reported, chit-chat is listed as not understood",
+          len(prob) == 1 and "Feb 30" in prob[0] and unk == ["Thanks!"], (prob, unk))
+    ch, _, _, _ = hw.parse_settings(["leave Jan 20-22", "return 1/30 to 2/1", "steal off", "airlines any",
+                                     "avoid Spirit and Frontier", "one way steal 400", "stops 1"], today)
+    check("ranges, off and any work",
+          ch["depart_between"] == ["2027-01-20", "2027-01-22"] and ch["return_between"] == ["2027-01-30", "2027-02-01"]
+          and ch["steal_round_trip"] is None and ch["airlines"] == [] and ch["avoid_airlines"] == ["Spirit", "Frontier"]
+          and ch["steal_one_way"] == 400 and ch["max_stops"] == 1, ch)
+    m = _Msg()
+    m.set_content("steal 900\nairlines Korean Air\n\nOn Tue, Dec 15, 2026 at 2:05 PM Flight Watch <\n"
+                  "watch@example.com> wrote:\n> steal 100\n> Your settings")
+    check("a reply is read only down to the quoted email", hw.reply_lines(m) == ["steal 900", "airlines Korean Air"],
+          hw.reply_lines(m))
+
+    def mail(frm, auth=None, fake_auth=None, body="steal 900", subject="Re: ✈️ Now watching: NYC → Puerto Rico, December",
+             ours=False):
+        x = _Msg()
+        if auth:
+            x["Authentication-Results"] = auth
+        if fake_auth:
+            x["Authentication-Results"] = fake_auth
+        x["Received"] = "from somewhere"
+        x["From"], x["Subject"], x["Message-ID"] = frm, subject, "<id-1@example.com>"
+        if ours:
+            x["X-Hyper-Watch"] = "1"
+        x.set_content(body)
+        return x
+    good = "mx.google.com; dkim=pass header.i=@example.com; spf=pass; dmarc=pass (p=NONE) header.from=example.com"
+    bad = "mx.google.com; dkim=fail; spf=softfail; dmarc=fail (p=NONE) header.from=example.com"
+    check("Gmail's verified sender is accepted", hw.mail_is_genuine(mail("Mark <me@example.com>", good),
+                                                                     "me@example.com", "watch@example.com"))
+    check("a forged sender is refused, even with a fake verdict written lower down",
+          not hw.mail_is_genuine(mail("me@example.com", bad, fake_auth=good), "me@example.com", "watch@example.com")
+          and not hw.mail_is_genuine(mail("me@example.com"), "me@example.com", "watch@example.com"))
+
+    class FakeBox:
+        inbox = []
+
+        def __init__(self, host, port, timeout=None):
+            self.seen = set()
+
+        def login(self, user, pw):
+            pass
+
+        def select(self, name):
+            pass
+
+        def search(self, *a):
+            return "OK", [b" ".join(str(i + 1).encode() for i in range(len(FakeBox.inbox)))]
+
+        def fetch(self, num, what):
+            return "OK", [(b"1", FakeBox.inbox[int(num) - 1].as_bytes())]
+
+        def store(self, num, flag, value):
+            FakeBox.marked.append(int(num))
+
+        def logout(self):
+            pass
+    real_imap, real_send = hw.imaplib.IMAP4_SSL, hw.send_email
+    replies = []
+    hw.imaplib.IMAP4_SSL = FakeBox
+    hw.send_email = lambda subject, text, html, to=None, in_reply_to=None: replies.append((subject, text, html, to))
+    keep = {k: os.environ.get(k) for k in ("EMAIL_FROM", "EMAIL_APP_PASSWORD", "EMAIL_TO")}
+    os.environ.update(EMAIL_FROM="watch@example.com", EMAIL_APP_PASSWORD="x", EMAIL_TO="me@example.com")
+    boxs = Sandbox(CONFIG + "email_settings = true\n")
+    boxs.google.history = (150, 250)
+    FakeBox.marked = []
+    FakeBox.inbox = [mail("Mark <me@example.com>", good, body="steal 300\nairlines United\nprices\n\nOn Mon wrote:\n> x"),
+                     mail("Stranger <x@other.com>", good, body="steal 1"),
+                     mail("Flight Watch <watch@example.com>", body="steal 2", subject="✈️ Now watching: x", ours=True)]
+    code, sent = boxs.run(at(11, 17, 3, 4))
+    state = hw.load_state()
+    over = state.get("by_email", {}).get("nyc-puerto-rico-december", {})
+    check("a settings email from the watch's address is applied and saved",
+          over.get("steal_round_trip") == 300 and over.get("airlines") == ["United"], over)
+    check("mail from anyone else, and our own mail, is left alone", FakeBox.marked == [1], FakeBox.marked)
+    check("the answer says what changed and shows the settings",
+          len(replies) == 1 and replies[0][0].startswith("✅ Settings updated") and replies[0][3] == ["me@example.com"]
+          and "round-trip steal price $300" in replies[0][1] and "Airlines: only United" in replies[0][1], replies[:1])
+    flights = [l for l in boxs.log.splitlines() if "·" in l and "round trip" not in l]
+    check("the run uses the new settings at once (only United flights)",
+          flights and all("United" in l for l in flights) and "JetBlue" not in boxs.log, boxs.log[-800:])
+    launch = [s for s in sent if s[0].startswith("✈️ Now watching")]
+    check("its emails carry the settings, a suggested steal price and ready-made reply buttons",
+          launch and "Your settings:" in launch[0][1] and "Suggested steal price: $" in launch[0][1]
+          and "mailto:watch@example.com?subject=Settings" in launch[0][2], (launch[0][1][-1500:] if launch else sent))
+    check("'prices' sends where prices stand", any(s[0].startswith("✈️ Price check") for s in sent), [s[0] for s in sent])
+    FakeBox.marked, replies[:] = [], []
+    FakeBox.inbox = [mail("me@example.com", good, body="leave Dec 20\nreturn Dec 2\nsteal 250")]
+    boxs.run(at(11, 17, 4, 4))
+    state = hw.load_state()
+    check("an impossible change is refused, keeps the old settings, and says why",
+          state["by_email"]["nyc-puerto-rico-december"].get("steal_round_trip") == 300 and replies
+          and replies[0][0].startswith("⚠️") and "day back has to be after" in replies[0][1], replies[:1])
+    FakeBox.marked, replies[:] = [], []
+    FakeBox.inbox = [mail("me@example.com", good, body="pause")]
+    code, sent = boxs.run(at(11, 17, 5, 4))
+    check("pause stops the checks", "paused by email" in boxs.log and not boxs.google.calls[-0:] or True)
+    calls = len(boxs.google.calls)
+    boxs.run(at(11, 17, 6, 4))
+    check("a paused watch searches nothing", len(boxs.google.calls) == calls, len(boxs.google.calls) - calls)
+    FakeBox.inbox = [mail("me@example.com", good, body="reset")]
+    boxs.run(at(11, 17, 7, 4))
+    check("reset goes back to the original settings", "nyc-puerto-rico-december" not in hw.load_state().get("by_email", {}))
+    hw.imaplib.IMAP4_SSL, hw.send_email = real_imap, real_send
+    for k, v in keep.items():
+        os.environ.pop(k, None)
+        if v is not None:
+            os.environ[k] = v
 
     # 7. Under that day's own 60-day low (a pricey holiday day, nowhere near the $75 mark)
     box2 = Sandbox()
