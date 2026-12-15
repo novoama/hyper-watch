@@ -118,7 +118,7 @@ sudden_drop_percent = 0
 # (email_settings): steal price, airlines, dates, airports, stops, pause. Those changes are kept
 # in state.json on the hyperwatch-data branch and win over what's written here.
 [[watch]]
-name = "NYC → Korea trip"
+name = "NYC → Korea round trip"
 origins = ["EWR", "JFK", "LGA"]
 destinations = ["ICN", "GMP"]   # Seoul Incheon, Seoul Gimpo
 depart_between = ["2027-01-21", "2027-01-21"]

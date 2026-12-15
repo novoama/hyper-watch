@@ -1351,7 +1351,8 @@ def nights_for(depart, back):
 
 def suggested_steal(watch, memory, out_days, now):
     """A round-trip price worth jumping on, from Google's last 60 days of prices for the
-    cheapest trip right now: cheaper than on 3 of every 4 of those days.
+    cheapest trip right now: halfway between those days' lowest and the price that beat
+    3 of every 4 of them, so only the cheapest stretch of days gets there.
     -> {"price", "typical", "low"} or None while the histories are still loading"""
     trips = best_round_trips(watch, memory, out_days, now, count=1)
     if not trips:
@@ -1361,8 +1362,9 @@ def suggested_steal(watch, memory, out_days, now):
     a, b = baseline(days.get(f"out|{d_out.isoformat()}")), baseline(days.get(f"back|{d_back.isoformat()}"))
     if not (a.get("p25") and b.get("p25")):
         return None
-    return {"price": int((a["p25"] + b["p25"]) // 10 * 10), "typical": a["median"] + b["median"],
-            "low": a["low"] + b["low"], "out": d_out, "back": d_back}
+    low, quarter = a["low"] + b["low"], a["p25"] + b["p25"]
+    return {"price": int((low + quarter) / 2 // 10 * 10), "typical": a["median"] + b["median"],
+            "low": low, "now": trips[0][0], "out": d_out, "back": d_back}
 
 
 def current_settings(watch):
@@ -1395,7 +1397,9 @@ def settings_block(watch, memory, out_days, now):
     if tip:
         line = (f"Suggested steal price: {money(tip['price'])} round trip. Over the past 60 days these flights "
                 f"usually cost about {money(tip['typical'])} together and were as low as {money(tip['low'])}, "
-                f"so {money(tip['price'])} or less is cheaper than on 3 of every 4 days.")
+                f"so {money(tip['price'])} or less would be one of the cheapest stretches. "
+                f"Right now it's {money(tip['now'])}"
+                + (", already at or under that." if tip["now"] <= tip["price"] else "."))
         text += ["", line]
         html.append(f'<div style="margin-top:8px;{GOOD}">{escape(line)}</div>')
     elif out_days:
@@ -1887,6 +1891,8 @@ def run(args, fetch, now):
         print("\n(dry run: no email sent, nothing saved)")
         return 0
 
+    for gone in set(state.get("watches", {})) - {w["id"] for w in watches}:
+        del state["watches"][gone]  # a renamed or removed watch
     check_health(state, ok, tried, now, settings["tz"])
     state["last_run"] = iso(now)
     state["finished"] = all_over
