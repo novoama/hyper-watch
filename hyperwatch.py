@@ -93,6 +93,8 @@ WATCH_DEFAULTS = {
     "paused": False,          # true = this watch skips its checks and sends nothing
     "email_settings": False,  # true = whoever gets this watch's emails can change it by email (see SETTINGS BY EMAIL)
     "send_test": "",          # any new text here sends one [TEST] copy of the watch's hello email on the next check
+    "use_own_address": True,  # false = keep sending to EMAIL_TO even once email_to_secret is set (until it's confirmed)
+    "test_to_own_address": False,  # true = send_test goes to the email_to_secret address instead
 }
 WATCH_REQUIRED = ("name", "origins", "destinations", "depart_between", "return_between")
 AIRPORT_NAMES = {
@@ -292,7 +294,7 @@ def check_watch(w, n, settings):
         watch["send_test"] = str(watch["send_test"]).strip()
         watch["airlines"] = _names(watch["airlines"], f"{where} airlines")
         watch["avoid_airlines"] = _names(watch["avoid_airlines"], f"{where} avoid_airlines")
-        for key in ("paused", "email_settings"):
+        for key in ("paused", "email_settings", "use_own_address", "test_to_own_address"):
             if not isinstance(watch[key], bool):
                 raise ConfigError(f"{where} {key} should be true or false")
     return watch
@@ -1904,7 +1906,8 @@ def print_table(watch, memory, out_days, back_days, now):
 def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary_now=False):
     """-> (searches that came back, searches tried, whether this watch is over)"""
     tz = settings["tz"]
-    say = lambda subject, text, html: tell(subject, text, html, to=watch_recipients(watch))  # noqa: E731
+    live_to = watch_recipients(watch) if watch["use_own_address"] else None
+    say = lambda subject, text, html, to=live_to: tell(subject, text, html, to=to)  # noqa: E731
     today = now.astimezone(tz).date()
     stage = phase(watch, today)
     if stage != "on":
@@ -1963,9 +1966,13 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
         if say(*overview_email("launch", watch, memory, out_days, back_days, now, tz, repo)):
             memory["launched"] = iso(now)
     if watch["send_test"] and memory.get("test_sent") != watch["send_test"] and covered >= 0.85:
-        subject, text, html = overview_email("launch", watch, memory, out_days, back_days, now, tz, repo)
-        if say(f"[TEST] {subject}", text, html):
-            memory["test_sent"] = watch["send_test"]
+        test_to = watch_recipients(watch) if watch["test_to_own_address"] else live_to
+        if watch["test_to_own_address"] and not test_to:
+            print(f"! The test for {watch['name']} should go to {watch['email_to_secret']}, but that secret is empty")
+        else:
+            subject, text, html = overview_email("launch", watch, memory, out_days, back_days, now, tz, repo)
+            if say(f"[TEST] {subject}", text, html, to=test_to):
+                memory["test_sent"] = watch["send_test"]
     sent = memory.setdefault("summaries", [])
     wanted = [m.strftime("%Y-%m-%d %H:%M") for m in watch["summary_at"] if m <= now < m + timedelta(hours=12)]
     wanted = [stamp for stamp in wanted if stamp not in sent]

@@ -128,4 +128,6 @@ max_stops = 1
 max_hours = 30
 email_to_secret = "EMAIL_TO_KOREA"
 email_settings = true
-send_test = "Dec 15, redesigned email"   # change this text to send another [TEST] email
+send_test = "Dec 15, test to the new address"   # change this text to send another [TEST] email
+test_to_own_address = true   # tests go to the EMAIL_TO_KOREA address
+use_own_address = false      # live alerts stay on EMAIL_TO until Mark confirms the new address

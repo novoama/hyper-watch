@@ -401,6 +401,20 @@ def main():
         if v is not None:
             os.environ[k] = v
 
+    # 6e. A new address that isn't confirmed yet: only the test goes there
+    os.environ["EMAIL_TO_TEST"] = "new@example.com"
+    gated = CONFIG + 'email_to_secret = "EMAIL_TO_TEST"\nuse_own_address = false\ntest_to_own_address = true\nsend_test = "x"\n'
+    boxg = Sandbox(gated)
+    boxg.run(at(11, 17, 3, 4))
+    check("before it's confirmed, the hello goes to the main address and only the test to the new one",
+          [(x[0][:7], y) for x, y in zip(boxg.sent, boxg.to)] == [("✈️ Now ", None), ("[TEST] ", ["new@example.com"])],
+          list(zip([x[0] for x in boxg.sent], boxg.to)))
+    os.environ.pop("EMAIL_TO_TEST", None)
+    boxg2 = Sandbox(gated.replace('send_test = "x"', 'send_test = "y"'))
+    boxg2.run(at(11, 17, 3, 4))
+    check("with the new address empty, the test isn't sent anywhere else",
+          [x[0][:7] for x in boxg2.sent] == ["✈️ Now "] and "that secret is empty" in boxg2.log, boxg2.log[-300:])
+
     # 7. Under that day's own 60-day low (a pricey holiday day, nowhere near the $75 mark)
     box2 = Sandbox()
     box2.google.default_out, box2.google.history = 420, (380, 700)
