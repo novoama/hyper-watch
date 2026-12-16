@@ -129,5 +129,5 @@ max_hours = 30
 email_to_secret = "EMAIL_TO_KOREA"
 email_settings = true
 send_test = "Dec 16, test to the original address"   # change this text to send another [TEST] email
-test_to_own_address = false  # tests go to the original address (EMAIL_TO); true sends them to EMAIL_TO_KOREA
-use_own_address = false      # live alerts stay on EMAIL_TO until Mark confirms the new address
+test_to_own_address = true   # tests go to the EMAIL_TO_KOREA address (false = the original address)
+use_own_address = true       # since Dec 16 (Mark confirmed): live Korea emails go to EMAIL_TO_KOREA
