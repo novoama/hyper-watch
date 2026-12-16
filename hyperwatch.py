@@ -69,6 +69,9 @@ SETTINGS_DEFAULTS = {
     "max_searches_per_run": 0, # at most this many searches per run, stalest first (0 = no limit)
     "monthly_run_cap": 0,      # pause after this many runs in a month (0 = no limit)
     "timezone": "America/New_York",
+    "hidden_every_minutes": 180,   # each travel day's skiplag search at most this often (it slows down by itself)
+    "hidden_max_per_run": 6,       # skiplag searches per check, across all watches together
+    "hidden_budget_seconds": 12,
 }
 WATCH_DEFAULTS = {
     "nights": [2, 10],
@@ -95,6 +98,9 @@ WATCH_DEFAULTS = {
     "send_test": "",          # any new text here sends one [TEST] copy of the watch's hello email on the next check
     "use_own_address": True,  # false = keep sending to EMAIL_TO even once email_to_secret is set (until it's confirmed)
     "test_to_own_address": False,  # true = send_test goes to the email_to_secret address instead
+    "hidden_city": True,      # also look for skiplag (hidden-city) tickets on trips out
+    "hidden_city_beyond": [], # cities past the destination to try; empty = the built-in list for it
+    "hidden_city_margin": 40, # only when that many dollars under the regular fare
 }
 WATCH_REQUIRED = ("name", "origins", "destinations", "depart_between", "return_between")
 AIRPORT_NAMES = {
@@ -203,10 +209,11 @@ def load_config(path=None, overrides=None, strict=False):
     if unknown:
         raise ConfigError(f"[settings] has unknown option(s): {', '.join(unknown)} (typo?)")
     settings = {**SETTINGS_DEFAULTS, **user}
-    for key in ("workers", "tries", "budget_seconds", "back_every_minutes"):
+    for key in ("workers", "tries", "budget_seconds", "back_every_minutes", "hidden_every_minutes",
+                "hidden_budget_seconds"):
         if not (_num(settings[key]) and settings[key] >= 1):
             raise ConfigError(f"[settings] {key} should be a number, 1 or more")
-    for key in ("out_every_minutes", "max_searches_per_run", "monthly_run_cap"):
+    for key in ("out_every_minutes", "max_searches_per_run", "monthly_run_cap", "hidden_max_per_run"):
         if not (_num(settings[key]) and settings[key] >= 0):
             raise ConfigError(f"[settings] {key} should be a number, 0 or more")
     try:
@@ -295,7 +302,11 @@ def check_watch(w, n, settings):
         watch["send_test"] = str(watch["send_test"]).strip()
         watch["airlines"] = _names(watch["airlines"], f"{where} airlines")
         watch["avoid_airlines"] = _names(watch["avoid_airlines"], f"{where} avoid_airlines")
-        for key in ("paused", "email_settings", "use_own_address", "test_to_own_address"):
+        if watch["hidden_city_beyond"]:
+            watch["hidden_city_beyond"] = _airports(watch["hidden_city_beyond"], f"{where} hidden_city_beyond")
+        if not (_num(watch["hidden_city_margin"]) and watch["hidden_city_margin"] >= 0):
+            raise ConfigError(f"{where} hidden_city_margin should be a dollar amount like 40")
+        for key in ("paused", "email_settings", "use_own_address", "test_to_own_address", "hidden_city"):
             if not isinstance(watch[key], bool):
                 raise ConfigError(f"{where} {key} should be true or false")
     return watch
@@ -406,6 +417,8 @@ def options(payload):
                     "leaves": list(_hm(legs[0][8])),
                     "lands": list(_hm(legs[-1][10])),
                     "next_day": tuple(legs[-1][21]) != tuple(legs[0][20]),
+                    "legs": [{"to": l[6], "lands": list(_hm(l[10])), "minutes": l[11] or 0,
+                              "next_day": tuple(l[21]) != tuple(legs[0][20])} for l in legs],
                 })
             except Exception:  # one odd row shouldn't sink the page
                 continue
@@ -607,6 +620,7 @@ def forget_past(memory, today):
     stamp = today.isoformat()
     memory["days"] = {k: v for k, v in memory.get("days", {}).items() if k.split("|")[1] > stamp}
     memory["alerts"] = {k: v for k, v in memory.get("alerts", {}).items() if k > stamp}
+    memory["hidden_alerts"] = {k: v for k, v in memory.get("hidden_alerts", {}).items() if k > stamp}
 
 
 def recent_usual(rec, now):
@@ -1011,6 +1025,11 @@ def overview_email(kind, watch, memory, out_days, back_days, now, tz, repo):
             html.append(f'<div style="margin:4px 0"><b>{escape(line)}</b><br>'
                         f'<span style="{MUTED}">{escape(legs)}</span></div>')
         html.append("</div>")
+    if hidden_beyond(watch):
+        h_text, h_html = skiplag_summary(watch, memory, out_days, now)
+        text += ["", "Skiplag (hidden-city):"] + h_text
+        html.append(f'<div style="{CARD}"><div style="font-weight:600;margin-bottom:6px">Skiplag (hidden-city)</div>'
+                    f"{h_html}</div>")
     text += ["", "You'll get an alert for:"] + ["  - " + r for r in rules_text(watch)]
     html.append(f'<div style="{CARD}"><div style="font-weight:600;margin-bottom:6px">'
                 f"You'll get an alert for</div>"
@@ -1054,6 +1073,12 @@ def latest_markdown(watches, state, now, tz):
             for total, d_out, d_back, a, b in trips:
                 out.append(f"| {day_str(d_out)} | {day_str(d_back)} | **{money(total)}** | "
                            f"{money(a['price'])} {flight_line(a)} | {money(b['price'])} {flight_line(b)} |")
+            out.append("")
+        deals = hidden_deals(watch, memory, out_days, now) if hidden_beyond(watch) else []
+        if deals:
+            out += ["### Skiplag (hidden-city) tickets out", "", "| Out | Price | Saves | Flight |", "|---|---|---|---|"]
+            out += [f"| {day_str(d['day'])} | **{money(d['best']['price'])}** | {money(d['save'])} | "
+                    f"{hidden_line(d['best'])} |" for d in deals[:10]]
             out.append("")
         for direction, days, title in (("out", out_days, "One-way out, by day"),
                                        ("back", back_days, "One-way home, by day")):
@@ -1145,6 +1170,270 @@ def send_email(subject, text, html, to=None, in_reply_to=None):
     raise problem
 
 
+# ─────────────────────── skiplag (hidden-city) fares ───────────────────────
+# A ticket to a city PAST your destination is sometimes cheaper than a ticket to the
+# destination itself, even though it stops there. You'd fly the first part and leave
+# the airport at the stop. Hyper Watch looks for these on trips out only (book the way
+# home separately, as it already prices trips as two one-ways), on its own slower
+# schedule shared by every watch, so the regular checks always come first. If Google
+# starts turning more regular searches away, it searches for these less often, and
+# stops for a while if that isn't enough. It never emails about any of that.
+
+HIDDEN_BEYOND = {   # cities a ticket might continue to after stopping at the destination
+    "MSP": ["FAR", "FSD", "BIS", "GFK", "RAP", "BIL", "BZN"],
+    "SJU": ["STT", "STX", "SXM", "EIS", "ANU", "SKB"],
+    "ICN": ["NRT", "KIX", "TPE", "BKK", "MNL", "SGN", "HAN"],
+}
+HIDDEN_FRESH_HOURS = 8
+HIDDEN_MAX_EVERY = 12 * 60     # slowest it throttles down to before pausing
+HIDDEN_PAUSE_HOURS = 12
+THROTTLE_LOW, THROTTLE_OK = 0.85, 0.90   # share of regular searches that came back
+THROTTLE_WINDOW = 6                       # checks averaged
+THROTTLE_COOLDOWN = timedelta(hours=1)
+
+
+def hidden_beyond(watch):
+    if not watch["hidden_city"]:
+        return []
+    if watch["hidden_city_beyond"]:
+        return watch["hidden_city_beyond"]
+    return HIDDEN_BEYOND.get(watch["destinations"][0], [])
+
+
+def hidden_options(payload, watch):
+    """Tickets that stop at one of the watch's destinations on the way somewhere else.
+    -> the cheapest one, described as the trip you'd actually fly (to the stop), or None"""
+    found = []
+    for o in options(payload):
+        stops = o["via"]
+        hit = next((i for i, a in enumerate(stops) if a in watch["destinations"]), None)
+        if hit is None or hit > watch["max_stops"] or not airlines_ok(o, watch):
+            continue
+        leg = o["legs"][hit]
+        found.append({**o, "ticket_to": o["destination"], "destination": stops[hit], "via": stops[:hit],
+                      "stops": hit, "lands": leg["lands"], "next_day": leg["next_day"],
+                      "minutes": sum(l["minutes"] for l in o["legs"][:hit + 1]), "hidden": True})
+    return min(found, key=lambda o: (o["price"], o["stops"], o["minutes"]), default=None)
+
+
+def hidden_due(watches, state, now, settings):
+    """Every (watch, day) whose skiplag search is due, stalest first."""
+    throttle = state.get("hidden_throttle", {})
+    paused = parse_iso(throttle.get("paused_until"))
+    if paused and now < paused:
+        return []
+    every = max(settings["hidden_every_minutes"], throttle.get("every", 0))
+    due = []
+    for watch in watches:
+        if watch["paused"] or not hidden_beyond(watch):
+            continue
+        tz = settings["tz"]
+        if phase(watch, now.astimezone(tz).date()) != "on":
+            continue
+        memory = state.get("watches", {}).get(watch["id"], {})
+        out_days, _ = window_days(watch, now.astimezone(tz).date())
+        for day in out_days:
+            checked = parse_iso(memory.get("days", {}).get(f"hid|{day.isoformat()}", {}).get("checked"))
+            age = float("inf") if checked is None else (now - checked).total_seconds() / 60
+            if age >= every:
+                due.append((-age, day, watch))
+    due.sort(key=lambda x: (x[0], x[1]))
+    return [(watch, day) for _, day, watch in due[:int(settings["hidden_max_per_run"])]]
+
+
+def check_hidden(watches, state, now, settings, fetch):
+    """This run's skiplag searches, all watches together. -> (came back, tried, {watch id: days checked})"""
+    tasks = hidden_due(watches, state, now, settings)
+    if not tasks:
+        return 0, 0, {}
+    deadline = time.monotonic() + settings["hidden_budget_seconds"]
+
+    def one(task):
+        watch, day = task
+        tfs = one_way_tfs(day, watch["origins"], hidden_beyond(watch), watch["max_stops"] + 1)
+        payload, problem = load_one(tfs, settings["tries"], fetch, deadline)
+        if payload is None:
+            return task, False, None
+        try:
+            return task, True, hidden_options(payload, watch)
+        except Exception:
+            return task, False, None
+
+    ok, checked = 0, {}
+    with ThreadPoolExecutor(max_workers=int(settings["workers"])) as pool:
+        for (watch, day), loaded, best in pool.map(one, tasks):
+            if not loaded:
+                continue
+            ok += 1
+            memory = state.setdefault("watches", {}).setdefault(watch["id"], {})
+            memory.setdefault("days", {})[f"hid|{day.isoformat()}"] = {"checked": iso(now), "best": best}
+            checked.setdefault(watch["id"], set()).add(day)
+    print(f"\nSkiplag: {ok} of {len(tasks)} searches came back")
+    return ok, len(tasks), checked
+
+
+def hidden_deals(watch, memory, out_days, now, only=None):
+    """Days where a skiplag ticket beats that day's regular one-way out by the watch's margin.
+    only: just these days (the ones checked in this run). Cheapest first."""
+    deals = []
+    for day in out_days:
+        if only is not None and day not in only:
+            continue
+        hid = memory.get("days", {}).get(f"hid|{day.isoformat()}")
+        reg = memory.get("days", {}).get(f"out|{day.isoformat()}")
+        if not (fresh(hid, now, HIDDEN_FRESH_HOURS) and fresh(reg, now)):
+            continue
+        h, r = hid["best"], reg["best"]
+        if h["price"] > r["price"] - watch["hidden_city_margin"]:
+            continue
+        home = ways_home(watch, memory, day, now)
+        total = h["price"] + home[0][0] if home else None
+        deals.append({"day": day, "best": h, "regular": r, "save": r["price"] - h["price"],
+                      "home": home[:1], "total": total})
+    return sorted(deals, key=lambda d: (d["total"] or d["best"]["price"], d["day"]))
+
+
+def hidden_alert_worthy(watch, deal):
+    cap = watch["steal_round_trip"]
+    return not cap or (deal["total"] is not None and deal["total"] <= cap)
+
+
+def hidden_is_news(memory, deal):
+    prev = memory.get("hidden_alerts", {}).get(deal["day"].isoformat())
+    return not prev or deal["best"]["price"] <= prev["price"] - max(10, 0.1 * prev["price"])
+
+
+SKIPLAG_CATCHES = ("Skiplag catches: carry-on only (a checked bag goes on to the ticket's last city), "
+                   "book it one way, never as part of a round trip, and don't add your airline account number "
+                   "(airlines forbid this and can cancel miles). If the airline reroutes you through another "
+                   "city, you'd miss your stop. On an international ticket you'd also have to be allowed to "
+                   "leave at the stop.")
+
+
+def hidden_line(o):
+    lands = clock(o["lands"]) + (" next day" if o["next_day"] else "")
+    return (f"{o['origin']} → {o['destination']} · {airline(o)} · {stops_str(o)} · {clock(o['leaves'])} → {lands}"
+            f" · ticket continues to {place(o['ticket_to'])}")
+
+
+def hidden_email(watch, deals, now, tz, memory, out_days):
+    top = deals[0]
+    o = top["best"]
+    subject = (f"🚨 Skiplag fare {money(o['price'])}: {o['origin']}→{o['destination']} {day_str(top['day'])}, "
+               f"{money(top['save'])} under the regular fare")
+    text, cards = [watch["name"], ""], []
+    for d in deals[:MAX_CARDS]:
+        o, r = d["best"], d["regular"]
+        link = search_url(d["day"], o["origin"], o["ticket_to"], watch["max_stops"] + 1)
+        lines = [f"{day_str(d['day'])}: {money(o['price'])} one way to {place(o['destination'])} on a ticket to "
+                 f"{place(o['ticket_to'])} ({money(d['save'])} under the regular {money(r['price'])})",
+                 hidden_line(o), f"Book a one-way ticket to {o['ticket_to']} and leave the airport at "
+                                 f"{o['destination']}."]
+        if d["home"]:
+            p, back_day, b = d["home"][0]
+            lines.append(f"With the cheapest way home ({day_str(back_day)}, {money(p)}): {money(d['total'])} round trip.")
+        text += lines + [f"Google Flights: {link}", ""]
+        cards.append(
+            f'<div style="{CARD}"><div style="font-size:15px;font-weight:600">{escape(day_str(d["day"]))} to '
+            f'{escape(place(o["destination"]))}</div><div style="font-size:30px;font-weight:700;margin:2px 0">'
+            f'{money(o["price"])} <span style="font-size:14px;font-weight:400;color:#666">one way, skiplag</span></div>'
+            f'<div>{escape(hidden_line(o))}</div>'
+            f'<div style="{GOOD};margin-top:6px">✔ {money(d["save"])} under the regular fare ({money(r["price"])})</div>'
+            + "".join(f'<div style="margin-top:6px">{escape(x)}</div>' for x in lines[2:])
+            + f'<div style="margin-top:12px"><a href="{escape(link)}" style="{BUTTON}">Open in Google Flights</a>'
+              f"</div></div>")
+    text += [SKIPLAG_CATCHES, ""]
+    cards.append(f'<div style="background:#fff4d6;border-radius:8px;padding:10px 12px;font-size:13px">'
+                 f"{escape(SKIPLAG_CATCHES)}</div>")
+    foot = f"Checked {local_str(now, tz)}. {FINE_PRINT}"
+    if watch["email_settings"]:
+        more_text, more_html = settings_block(watch, memory, out_days, now)
+        text += more_text + ["", foot]
+        rows = [_section("Skiplag deal" if len(deals) == 1 else f"{len(deals)} skiplag deals", "".join(cards)),
+                more_html, f'<tr><td style="padding:14px 22px 20px;color:{SOFT};font-size:12px;'
+                           f'border-top:1px solid {LINE}">{escape(foot)}</td></tr>']
+        return subject, "\n".join(text), _shell(watch, "Skiplag alert", rows)
+    text.append(foot)
+    return subject, "\n".join(text), (f'<div style="{FONT}"><p><b>{escape(watch["name"])}</b></p>' + "".join(cards)
+                                       + f'<p style="{MUTED}">{escape(foot)}</p></div>')
+
+
+def skiplag_summary(watch, memory, out_days, now):
+    """-> (text lines, html) for the skiplag part of a "where prices stand" email."""
+    deals = hidden_deals(watch, memory, out_days, now)[:3]
+    if not deals:
+        line = (f"No skiplag ticket is {money(watch['hidden_city_margin'])} or more under the regular fare right "
+                f"now. You'll get an email when one is.")
+        return ["  " + line], f'<div style="color:#5f6b7a">{escape(line)}</div>'
+    text, html = [], []
+    for d in deals:
+        o = d["best"]
+        line = (f"{day_str(d['day'])}: {money(o['price'])}, {money(d['save'])} under the regular "
+                f"{money(d['regular']['price'])}")
+        text += ["  " + line, "    " + hidden_line(o)]
+        html.append(f'<div style="margin:4px 0"><b>{escape(line)}</b><br>'
+                    f'<span style="color:#5f6b7a;font-size:13px">{escape(hidden_line(o))}</span></div>')
+    text.append("  " + SKIPLAG_CATCHES)
+    html.append(f'<div style="margin-top:6px;color:#5f6b7a;font-size:12px">{escape(SKIPLAG_CATCHES)}</div>')
+    return text, "".join(html)
+
+
+def send_hidden_alerts(watches, state, now, settings, checked, fetch):
+    tz = settings["tz"]
+    for watch in watches:
+        days = checked.get(watch["id"])
+        if not days:
+            continue
+        memory = state["watches"][watch["id"]]
+        out_days, _ = window_days(watch, now.astimezone(tz).date())
+        deals = [d for d in hidden_deals(watch, memory, out_days, now, only=days)
+                 if hidden_alert_worthy(watch, d) and hidden_is_news(memory, d)]
+        for d in deals:
+            print(f"  ★ skiplag {day_str(d['day'])} {money(d['best']['price'])} "
+                  f"({money(d['save'])} under the regular fare): {hidden_line(d['best'])}")
+        if not deals:
+            continue
+        to = watch_recipients(watch) if watch["use_own_address"] else None
+        if tell(*hidden_email(watch, deals, now, tz, memory, out_days), to=to):
+            for d in deals:
+                memory.setdefault("hidden_alerts", {})[d["day"].isoformat()] = {"price": d["best"]["price"],
+                                                                                "at": iso(now)}
+
+
+def throttle_hidden(state, ok, tried, h_ok, h_tried, now, settings):
+    """Search for skiplag fares less often while Google turns more regular searches away."""
+    t = state.setdefault("hidden_throttle", {})
+    base = settings["hidden_every_minutes"]
+    t.setdefault("every", base)
+    if tried >= 5:
+        t["recent"] = (t.get("recent", []) + [round(ok / tried, 3)])[-THROTTLE_WINDOW:]
+    if h_tried:
+        t["skiplag_recent"] = (t.get("skiplag_recent", []) + [round(h_ok / h_tried, 3)])[-THROTTLE_WINDOW:]
+    recent = t.get("recent", [])
+    if len(recent) < THROTTLE_WINDOW:
+        return
+    rate = sum(recent) / len(recent)
+    changed = parse_iso(t.get("changed_at"))
+    if changed and now - changed < THROTTLE_COOLDOWN:
+        return
+    note = None
+    if rate < THROTTLE_LOW:
+        if t["every"] < HIDDEN_MAX_EVERY:
+            t["every"] = min(HIDDEN_MAX_EVERY, t["every"] * 2)
+            note = f"regular searches at {rate:.0%}, skiplag now every {t['every'] // 60:g} h"
+        elif not t.get("paused_until") or parse_iso(t["paused_until"]) < now:
+            t["paused_until"] = iso(now + timedelta(hours=HIDDEN_PAUSE_HOURS))
+            note = f"regular searches still at {rate:.0%}, skiplag paused for {HIDDEN_PAUSE_HOURS} h"
+    elif rate >= THROTTLE_OK and (t["every"] > base or t.get("paused_until")):
+        t.pop("paused_until", None)
+        t["every"] = max(base, t["every"] // 2)
+        note = f"regular searches back to {rate:.0%}, skiplag now every {t['every'] // 60:g} h"
+    if note:
+        t["changed_at"] = iso(now)
+        t["log"] = (t.get("log", []) + [{"at": iso(now), "note": note}])[-20:]
+        print(f"Skiplag pace: {note}")
+
+
 # ─────────────────────────── settings by email ───────────────────────────
 # On a watch with email_settings = true, whoever gets its emails can change it by
 # replying (or writing to the address the alerts come from) with lines like
@@ -1171,6 +1460,7 @@ SETTINGS_HELP = [
     ("nonstop only", "or stops 1 to allow one stop"),
     ("max hours 20", "skip trips longer than this, each way"),
     ("drop alerts off", "turn off the unusual-drop alerts (on to turn back on)"),
+    ("skiplag off", "stop looking for skiplag (hidden-city) tickets (on to turn back on)"),
     ("prices", "send me where prices stand right now"),
     ("pause", "stop checking and emailing (resume to start again)"),
     ("reset", "go back to the original settings"),
@@ -1318,6 +1608,8 @@ def parse_settings(lines, today):
                 changes["origins"] = _airport_list(m.group(1))
             elif m := re.fullmatch(r"(?:to|destinations?|going to)\s*[:=]?\s+(.+)", low):
                 changes["destinations"] = _airport_list(m.group(1))
+            elif m := re.fullmatch(r"(?:skip ?lag(?:ging)?|hidden[- ]city)(?: fares| search(?:es)?)?\s*[:=]?\s*(on|off)", low):
+                changes["hidden_city"] = m.group(1) == "on"
             elif re.fullmatch(r"(?:nonstops?|direct)(?: only| flights only)?|no stops|0 stops", low):
                 changes["max_stops"] = 0
             elif m := re.fullmatch(r"(?:max )?stops?\s*[:=]?\s*(\d)|(?:up to |max )?(\d) stops?(?: max)?", low):
@@ -1527,6 +1819,7 @@ def settings_block(watch, memory, out_days, now):
         ("One-way steal", money(watch["steal_one_way"]) if watch["steal_one_way"] else "Not set",
          f"one way steal {watch['steal_one_way'] or ''}"),
         ("Drop alerts", "On" if drops else "Off", "drop alerts " + ("off" if drops else "on")),
+        ("Skiplag", "On" if hidden_beyond(watch) else "Off", "skiplag " + ("off" if watch["hidden_city"] else "on")),
         ("Status", "Paused" if watch["paused"] else "Watching", "resume" if watch["paused"] else "pause"),
     ]
     cells = "".join(
@@ -1591,6 +1884,10 @@ def trip_email(kind, watch, memory, out_days, back_days, now, tz, repo):
             text += ["", "OTHER DATES"] + [f"  {day_str(o)} → {day_str(r)}: {money(t)}" for t, o, r, _, _ in trips[1:]]
     else:
         rows.append(_section("Cheapest right now", "<div>Prices are still loading.</div>"))
+    if hidden_beyond(watch):
+        h_text, h_html = skiplag_summary(watch, memory, out_days, now)
+        rows.append(_section("Skiplag (hidden-city)", h_html))
+        text += ["", "SKIPLAG (HIDDEN-CITY)"] + h_text
     more_text, more_html = settings_block(watch, memory, out_days, now)
     rows.append(more_html)
     text += more_text
@@ -1657,6 +1954,8 @@ def describe(changes):
             words.append("unusual-drop alerts " + ("on" if value else "off"))
         elif key == "paused":
             words.append("paused" if value else "resumed")
+        elif key == "hidden_city":
+            words.append("skiplag search " + ("on" if value else "off"))
     return words
 
 
@@ -2075,9 +2374,18 @@ def run(args, fetch, now):
         w_ok, w_tried, over = run_watch(watch, settings, state, now, args.dry_run, fetch,
                                         args.summary_now or watch["id"] in asked)
         ok, tried, all_over = ok + w_ok, tried + w_tried, all_over and over
+    h_ok, h_tried, checked = check_hidden(watches, state, now, settings, fetch)
     if args.dry_run:
+        for watch in watches:
+            memory = state.get("watches", {}).get(watch["id"], {})
+            out_days, _ = window_days(watch, now.astimezone(settings["tz"]).date())
+            for d in hidden_deals(watch, memory, out_days, now)[:3]:
+                print(f"  skiplag {watch['name']} {day_str(d['day'])}: {money(d['best']['price'])} "
+                      f"({money(d['save'])} under) {hidden_line(d['best'])}")
         print("\n(dry run: no email sent, nothing saved)")
         return 0
+    send_hidden_alerts(watches, state, now, settings, checked, fetch)
+    throttle_hidden(state, ok, tried, h_ok, h_tried, now, settings)
 
     for gone in set(state.get("watches", {})) - {w["id"] for w in watches}:
         del state["watches"][gone]  # a renamed or removed watch

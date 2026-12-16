@@ -77,6 +77,7 @@ class FakeGoogle:
         self.default_out, self.default_back, self.history = default_out, default_back, history
         self.out, self.back, self.confirm_price = {}, {}, {}
         self.calls, self.fail_all, self.fail_first = [], False, set()
+        self.skiplag, self.skiplag_calls = {}, []
 
     def __call__(self, tfs):
         raw = base64.b64decode(tfs)
@@ -85,6 +86,13 @@ class FakeGoogle:
         direction = "out" if codes[0] in NYC else "back"
         hidden = raw.endswith(b"\x88\x01\x01\x98\x01\x02")
         kind = "sweep" if len(codes) > 2 else ("confirm" if hidden else "history")
+        if "STT" in codes:  # a skiplag search: tickets past San Juan
+            self.skiplag_calls.append(day)
+            if self.fail_all:
+                raise hw.Withheld("Google withheld the results")
+            price = self.skiplag.get(day, self.default_out + 60)
+            return fake_page(other=[fake_option(price, "EWR", "STT", via=("SJU",), carrier="JetBlue", minutes=300),
+                                    fake_option(price - 50, "EWR", "SXM", via=("MIA",), minutes=320)])
         self.calls.append((direction, day, kind))
         if self.fail_all:
             raise hw.Withheld("Google withheld the results")
@@ -414,6 +422,55 @@ def main():
     boxg2.run(at(11, 17, 3, 4))
     check("with the new address empty, the test isn't sent anywhere else",
           [x[0][:7] for x in boxg2.sent] == ["✈️ Now "] and "that secret is empty" in boxg2.log, boxg2.log[-300:])
+
+    # 6f. Skiplag (hidden-city) tickets
+    page = fake_page(other=[fake_option(90, "EWR", "STT", via=("SJU",), carrier="JetBlue", minutes=300),
+                            fake_option(60, "EWR", "SXM", via=("MIA",), minutes=320)])
+    w = {"max_stops": 1, "destinations": ["SJU", "BQN", "PSE"], "airlines": [], "avoid_airlines": []}
+    h = hw.hidden_options(page, w)
+    check("a ticket past San Juan that stops there is found, and described as the flight to San Juan",
+          h and h["price"] == 90 and h["destination"] == "SJU" and h["ticket_to"] == "STT" and h["stops"] == 0, h)
+    no_rt = CONFIG.replace("steal_round_trip = 180\n", "")
+    boxh = Sandbox(no_rt)
+    boxh.google.skiplag[date(2026, 12, 2)] = 80      # $60 under the regular $140
+    boxh.google.skiplag[date(2026, 12, 3)] = 120     # only $20 under
+    code, sent = boxh.run(at(11, 17, 3, 4))
+    skip = [s for s in sent if "Skiplag" in s[0]]
+    check("skiplag searches are capped per check, across watches",
+          len(boxh.google.skiplag_calls) == 6, boxh.google.skiplag_calls)
+    check("a skiplag ticket $40+ under the regular fare sends one alert, with the catches",
+          len(skip) == 1 and "Wed, Dec 2" in skip[0][1] and "$60 under" in skip[0][0] and "carry-on only" in skip[0][1]
+          and "Thu, Dec 3" not in skip[0][1], [s[0] for s in sent])
+    calls = len(boxh.google.skiplag_calls)
+    code, sent = boxh.run(at(11, 17, 3, 34))
+    check("days already searched wait their turn (every 3 hours), and no repeat alert",
+          not any("Skiplag" in s[0] for s in sent) and all(d > date(2026, 12, 6) for d in boxh.google.skiplag_calls[calls:]),
+          boxh.google.skiplag_calls[calls:])
+    with_rt = Sandbox(CONFIG)
+    with_rt.google.skiplag[date(2026, 12, 2)] = 80
+    code, sent = with_rt.run(at(11, 17, 3, 4))
+    check("with a round-trip steal price, a skiplag fare must also fit under it",
+          not any("Skiplag" in s[0] for s in sent), [s[0] for s in sent])
+    st, cfg = {}, {"hidden_every_minutes": 180}
+    t0 = at(11, 17, 3, 4)
+    for i in range(6):
+        hw.throttle_hidden(st, 50, 100, 1, 6, t0 + timedelta(minutes=5 * i), cfg)
+    slowed = st["hidden_throttle"]["every"]
+    for i in range(6, 12):
+        hw.throttle_hidden(st, 50, 100, 1, 6, t0 + timedelta(minutes=5 * i), cfg)
+    check("when regular searches drop under 85%, skiplag slows down, at most once an hour",
+          slowed == 360 and st["hidden_throttle"]["every"] == 360, st)
+    for i in range(12, 60):
+        hw.throttle_hidden(st, 50, 100, 1, 6, t0 + timedelta(minutes=5 * i), cfg)
+    t1 = t0 + timedelta(minutes=5 * 59)
+    check("and pauses when it's already at its slowest", st["hidden_throttle"]["every"] == 720
+          and hw.parse_iso(st["hidden_throttle"].get("paused_until", "")) > t1, st["hidden_throttle"])
+    for i in range(60, 160):
+        hw.throttle_hidden(st, 95, 100, 6, 6, t0 + timedelta(minutes=5 * i), cfg)
+    check("then speeds back up once regular searches recover", st["hidden_throttle"]["every"] == 180
+          and "paused_until" not in st["hidden_throttle"], st["hidden_throttle"])
+    ch, _, _, _ = hw.parse_settings(["skiplag off"], date(2026, 12, 15))
+    check("skiplag can be turned off by email", ch == {"hidden_city": False}, ch)
 
     # 7. Under that day's own 60-day low (a pricey holiday day, nowhere near the $75 mark)
     box2 = Sandbox()
