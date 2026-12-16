@@ -131,3 +131,18 @@ email_settings = true
 send_test = "Dec 16, test to the original address"   # change this text to send another [TEST] email
 test_to_own_address = true   # tests go to the EMAIL_TO_KOREA address (false = the original address)
 use_own_address = true       # since Dec 16 (Mark confirmed): live Korea emails go to EMAIL_TO_KOREA
+
+# Since Dec 16: Mark asked for a Minnesota watch with no set dates. Defaults picked for him:
+# Minneapolis–St. Paul (MSP), any NYC airport, any day out over the next two months,
+# trips of 2 to 7 nights, up to 1 stop. No steal price yet. Its emails go to EMAIL_TO, and
+# whoever gets them can change any of this by replying (email_settings).
+[[watch]]
+name = "NYC → Minnesota"
+origins = ["EWR", "JFK", "LGA"]
+destinations = ["MSP"]   # Minneapolis–St. Paul
+depart_between = ["2026-12-18", "2027-02-15"]
+return_between = ["2026-12-20", "2027-02-22"]
+nights = [2, 7]
+max_stops = 1
+max_hours = 10
+email_settings = true

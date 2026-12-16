@@ -101,7 +101,8 @@ AIRPORT_NAMES = {
     "EWR": "Newark", "JFK": "JFK", "LGA": "LaGuardia", "HPN": "Westchester", "SWF": "Stewart",
     "ISP": "Islip", "TTN": "Trenton", "ACY": "Atlantic City", "PHL": "Philadelphia",
     "SJU": "San Juan", "BQN": "Aguadilla", "PSE": "Ponce",
-    "ICN": "Seoul Incheon", "GMP": "Seoul Gimpo",
+    "ICN": "Seoul Incheon", "GMP": "Seoul Gimpo", "MSP": "Minneapolis–St. Paul",
+    "RST": "Rochester, MN", "DLH": "Duluth",
 }
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 HISTORY_HOURS = 96      # hourly price memory per day, for the sudden-drop rule
@@ -1154,18 +1155,19 @@ def send_email(subject, text, html, to=None, in_reply_to=None):
 # coming from one of the watch's own addresses (or EMAIL_TO) is acted on.
 
 NAMED_PLACES = {"nyc": ["EWR", "JFK", "LGA"], "new york": ["EWR", "JFK", "LGA"],
-                "seoul": ["ICN", "GMP"], "korea": ["ICN", "GMP"]}
+                "seoul": ["ICN", "GMP"], "korea": ["ICN", "GMP"],
+                "minneapolis": ["MSP"], "minnesota": ["MSP"], "twin cities": ["MSP"]}
 OUR_SUBJECT_STARTS = ("✈️", "🚨", "✅", "⚠️", "⏸️", "ℹ️", "[TEST]")
 MONTHS = {m: i for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
 SETTINGS_HELP = [
     ("steal 850", "alert me when a round trip is $850 or less (steal off to stop)"),
     ("one way steal 450", "alert me when a one-way out is $450 or less"),
-    ("airlines Korean Air, Asiana", "only watch these airlines (airlines any to undo)"),
+    ("airlines Delta, United", "only watch these airlines (airlines any to undo)"),
     ("avoid Spirit", "never show this airline (avoid none to undo)"),
     ("dates Jan 21 to Jan 31", "the trip: the day out and the day back"),
     ("leave Jan 20 to Jan 22", "any day out in this range (return works the same way)"),
-    ("from EWR, JFK", "home airports (to ICN works the same way; nyc and seoul work too)"),
+    ("from EWR, JFK", "home airports (to works the same way; city names like nyc work too)"),
     ("nonstop only", "or stops 1 to allow one stop"),
     ("max hours 20", "skip trips longer than this, each way"),
     ("drop alerts off", "turn off the unusual-drop alerts (on to turn back on)"),
@@ -1517,7 +1519,7 @@ def settings_block(watch, memory, out_days, now):
         ("Airports", f"{', '.join(watch['origins'])} → {', '.join(watch['destinations'])}",
          f"from {', '.join(watch['origins'])}\nto {', '.join(watch['destinations'])}"),
         ("Airlines", airline_scope(watch)[:1].upper() + airline_scope(watch)[1:],
-         "airlines " + (", ".join(watch["airlines"]) if watch["airlines"] else "Korean Air, Asiana")),
+         "airlines " + (", ".join(watch["airlines"]) if watch["airlines"] else "Delta, United")),
         ("Avoid", ", ".join(watch["avoid_airlines"]) or "Nothing", "avoid " + (", ".join(watch["avoid_airlines"]) or "")),
         ("Stops", "Nonstop only" if watch["max_stops"] == 0 else f"Up to {watch['max_stops']}",
          "nonstop only" if watch["max_stops"] else "stops 1"),
