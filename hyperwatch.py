@@ -101,6 +101,10 @@ WATCH_DEFAULTS = {
     "hidden_city": True,      # also look for skiplag (hidden-city) tickets on trips out
     "hidden_city_beyond": [], # cities past the destination to try; empty = the built-in list for it
     "hidden_city_margin": 40, # only when that many dollars under the regular fare
+    "out_every_minutes": None,   # re-price each day out this often (empty = the [settings] value)
+    "back_every_minutes": None,  # re-price each day home this often (empty = the [settings] value)
+    "round_trip_search": None,   # also price real round trips (Google's round-trip fare, often far
+                                 # cheaper than two one-ways abroad); empty = on when 6 date pairs or fewer
 }
 WATCH_REQUIRED = ("name", "origins", "destinations", "depart_between", "return_between")
 AIRPORT_NAMES = {
@@ -277,6 +281,11 @@ def check_watch(w, n, settings):
         for key in ("under_60_day_low_percent", "sudden_drop_percent"):
             if not (_num(watch[key]) and 0 <= watch[key] < 100):
                 raise ConfigError(f"{where} {key} should be between 1 and 99, or 0 to turn it off")
+        for key in ("out_every_minutes", "back_every_minutes"):
+            if watch[key] is not None and not (_num(watch[key]) and watch[key] >= 0):
+                raise ConfigError(f"{where} {key} should be a number of minutes like 60")
+        if watch["round_trip_search"] is not None and not isinstance(watch["round_trip_search"], bool):
+            raise ConfigError(f"{where} round_trip_search should be true or false")
         if not (_num(watch["max_stops"]) and watch["max_stops"] in (0, 1, 2)):
             raise ConfigError(f"{where} max_stops should be 0 (nonstop only), 1, or 2")
         if not (_num(watch["max_hours"]) and watch["max_hours"] > 0):
@@ -352,6 +361,31 @@ def one_way_tfs(day, origins, destinations, max_stops=None, hide_self_transfer=T
         body += _int_field(17, 1)        # hide separate-ticket / self-transfer trips
     body += _int_field(19, 2)            # one way
     return base64.b64encode(body).decode()
+
+
+def _leg(day, origins, destinations, max_stops):
+    leg = _bytes_field(2, day.isoformat().encode())
+    if max_stops is not None:
+        leg += _int_field(5, int(max_stops))
+    leg += b"".join(_bytes_field(13, _bytes_field(2, a.encode())) for a in origins)
+    leg += b"".join(_bytes_field(14, _bytes_field(2, a.encode())) for a in destinations)
+    return _bytes_field(3, leg)
+
+
+def round_trip_tfs(out_day, back_day, origins, destinations, max_stops=None, hide_self_transfer=True):
+    """The tfs value for: one adult, economy, round trip. The page lists the flights out, each
+    priced as the whole round trip with the cheapest matching flight home."""
+    body = _leg(out_day, origins, destinations, max_stops) + _leg(back_day, destinations, origins, max_stops)
+    body += _bytes_field(8, bytes([1])) + _int_field(9, 1)
+    if hide_self_transfer:
+        body += _int_field(17, 1)
+    body += _int_field(19, 1)            # round trip
+    return base64.b64encode(body).decode()
+
+
+def round_trip_url(out_day, back_day, origin, destination, max_stops=None):
+    return (f"{URL}/search?tfs={round_trip_tfs(out_day, back_day, [origin], [destination], max_stops)}"
+            f"&hl=en&curr=USD")
 
 
 def search_url(day, origin, destination, max_stops=None):
@@ -488,8 +522,20 @@ def load_one(tfs, tries, fetch, deadline=None):
     return None, problem
 
 
+def with_flights(fetch):
+    """Since Dec 16 Google often answers automated loads with a normal-looking page that has no
+    flights on it. For a real route that's a withheld answer, not "no flights": try again."""
+    def get(tfs):
+        payload = fetch(tfs)
+        if not options(payload):
+            raise Withheld("the page loaded with no flights on it")
+        return payload
+    return get
+
+
 def sweep(tasks, watch, settings, fetch, deadline):
     """Run every (direction, day) search, a few at a time. -> [(task, summary|None, problem|None)]"""
+    fetch = with_flights(fetch)
 
     def one(task):
         direction, day = task
@@ -577,7 +623,8 @@ def plan(watch, memory, today, now, settings):
     max_searches_per_run, picks up where it left off next time."""
     out_days, back_days = window_days(watch, today)
     seen = memory.get("days", {})
-    every = {"out": settings["out_every_minutes"], "back": settings["back_every_minutes"]}
+    every = {d: watch.get(f"{d}_every_minutes") if watch.get(f"{d}_every_minutes") is not None
+             else settings[f"{d}_every_minutes"] for d in ("out", "back")}
     due = []
     for direction, days in (("out", out_days), ("back", back_days)):
         for day in days:
@@ -692,6 +739,105 @@ def refresh_baselines(watch, memory, out_days, now, settings, fetch, deadline, b
     return read, len(todo)
 
 
+def rt_pairs(watch, out_days, back_days):
+    """The (out, back) date pairs to price as real round trips, or [] when the watch has too many."""
+    lo, hi = (int(n) for n in watch["nights"])
+    homes = set(back_days)
+    pairs = [(d, d + timedelta(days=n)) for d in out_days for n in range(lo, hi + 1)
+             if d + timedelta(days=n) in homes]
+    on = watch["round_trip_search"]
+    if on is False or (on is None and len(pairs) > 6):
+        return []
+    return pairs
+
+
+def check_round_trips(watch, memory, pairs, now, settings, fetch, deadline):
+    """Price each pair as one round-trip ticket, and about once a day read Google's 60-day
+    round-trip price history for the cheapest airport pair. -> (keys priced, problems)"""
+    days, hour = memory.setdefault("days", {}), now.strftime("%Y-%m-%dT%H")
+    every = watch.get("out_every_minutes") if watch.get("out_every_minutes") is not None else settings["out_every_minutes"]
+    todo = []
+    for d_out, d_back in pairs:
+        rec = days.get(f"rt|{d_out.isoformat()}|{d_back.isoformat()}", {})
+        checked = parse_iso(rec.get("checked"))
+        if checked is None or (now - checked).total_seconds() / 60 >= every:
+            todo.append((d_out, d_back))
+    get = with_flights(fetch)
+
+    def one(pair):
+        tfs = round_trip_tfs(*pair, watch["origins"], watch["destinations"], watch["max_stops"])
+        return pair, load_one(tfs, settings["tries"], get, deadline)
+
+    priced, problems = set(), []
+    with ThreadPoolExecutor(max_workers=int(settings["workers"])) as pool:
+        for (d_out, d_back), (payload, problem) in pool.map(one, todo):
+            if payload is None:
+                problems.append(problem)
+                continue
+            key = f"rt|{d_out.isoformat()}|{d_back.isoformat()}"
+            rec = days.setdefault(key, {})
+            best = summarize(payload, watch, "out")["best"]
+            rec.update(checked=iso(now), best=best, new_low=False)
+            if best:
+                price = best["price"]
+                hourly = rec.setdefault("hourly", {})
+                hourly[hour] = min(price, hourly.get(hour, price))
+                cutoff = (now - timedelta(hours=HISTORY_HOURS)).strftime("%Y-%m-%dT%H")
+                rec["hourly"] = {h: v for h, v in hourly.items() if h >= cutoff}
+                rec["new_low"] = "low" in rec and price < rec["low"]
+                rec["low"] = min(price, rec.get("low", price))
+                priced.add(key)
+    # Google's 60-day history comes only with a plain search of ONE airport pair
+    stale = now - timedelta(hours=BASELINE_HOURS)
+    for key in sorted(priced):
+        rec = days[key]
+        bases = rec.setdefault("bases", {})
+        at = parse_iso(bases.get(pair_of(rec["best"]), {}).get("at"))
+        if at is not None and at >= stale:
+            continue
+        _, a, b = key.split("|")
+        o = rec["best"]
+        tfs = round_trip_tfs(date.fromisoformat(a), date.fromisoformat(b), [o["origin"]], [o["destination"]],
+                             watch["max_stops"], hide_self_transfer=False)
+        payload, _ = load_one(tfs, settings["tries"], fetch, deadline)
+        if payload is not None:
+            bases[pair_of(o)] = {"at": iso(now), **(price_history(payload) or {})}
+    return priced, problems
+
+
+def rt_baseline(rec):
+    if not rec or not rec.get("best"):
+        return {}
+    return (rec.get("bases") or {}).get(pair_of(rec["best"])) or {}
+
+
+def find_rt_steals(watch, memory, now, just_priced):
+    """Real round-trip fares that are a steal. Only fares priced in THIS run can trigger."""
+    steals = []
+    for key in sorted(just_priced):
+        rec = memory["days"][key]
+        _, a, b = key.split("|")
+        best, price, base, reasons = rec["best"], rec["best"]["price"], rt_baseline(rec), []
+        cap = watch["steal_round_trip"]
+        if cap and price <= cap:
+            reasons.append(f"round trip at or under your {money(cap)} round-trip steal price")
+        low = base.get("low")
+        if watch["under_60_day_low_percent"] and low and price <= low * (1 - watch["under_60_day_low_percent"] / 100):
+            reasons.append(f"{round((1 - price / low) * 100)}% under the lowest round-trip price Google recorded "
+                           f"for these dates in the previous {base['days']} days ({money(low)})")
+        usual = recent_usual(rec, now)
+        if (watch["sudden_drop_percent"] and usual and rec.get("new_low") and usual - price >= DROP_MIN_DOLLARS
+                and price <= usual * (1 - watch["sudden_drop_percent"] / 100)
+                and (not base.get("p25") or price <= base["p25"])):
+            reasons.append(f"round trip dropped {round((1 - price / usual) * 100)}% in the last day or so "
+                           f"(it had been about {money(usual)})")
+        if reasons:
+            steals.append({"day": date.fromisoformat(a), "back": date.fromisoformat(b), "price": price,
+                           "best": best, "nonstop": None, "main": None, "base": base, "reasons": reasons,
+                           "home": [], "total": price, "rt_only": True, "real_rt": True})
+    return steals
+
+
 # ───────────────────────────── judging ─────────────────────────────
 
 def money(p):
@@ -782,8 +928,11 @@ def still_there(steal, watch, settings, fetch):
     """Load that exact airport pair once more before emailing, so a one-off glitch can't
     set off an alert. -> True (seen again), False (gone), None (couldn't load the page)."""
     o = steal["best"]
-    tfs = one_way_tfs(steal["day"], [o["origin"]], [o["destination"]], watch["max_stops"])
-    payload, _ = load_one(tfs, settings["tries"], fetch)
+    if steal.get("real_rt"):
+        tfs = round_trip_tfs(steal["day"], steal["back"], [o["origin"]], [o["destination"]], watch["max_stops"])
+    else:
+        tfs = one_way_tfs(steal["day"], [o["origin"]], [o["destination"]], watch["max_stops"])
+    payload, _ = load_one(tfs, settings["tries"], with_flights(fetch))
     if payload is None:
         return None
     again = summarize(payload, watch, "out")["best"]
@@ -860,8 +1009,23 @@ def cheapest_days(memory, direction, days, now, count=None):
     return rows[:count] if count else rows
 
 
+def rt_records(memory, now, out_days=None):
+    """Fresh real round-trip fares: [(price, out day, back day, rec)]"""
+    found = []
+    for key, rec in memory.get("days", {}).items():
+        if not key.startswith("rt|") or not fresh(rec, now):
+            continue
+        _, a, b = key.split("|")
+        d_out, d_back = date.fromisoformat(a), date.fromisoformat(b)
+        if out_days is None or d_out in out_days:
+            found.append((rec["best"]["price"], d_out, d_back, rec))
+    return sorted(found, key=lambda x: (x[0], x[1]))
+
+
 def best_round_trips(watch, memory, out_days, now, count=3):
-    combos = []
+    """Cheapest round trips: Google's real round-trip fare where we search it (the flight home
+    is then None: Google prices it in but lists it on the next page), else two one-ways."""
+    combos = [(p, d, r, rec["best"], None) for p, d, r, rec in rt_records(memory, now, set(out_days))]
     for d in out_days:
         rec = memory.get("days", {}).get(f"out|{d.isoformat()}")
         if not fresh(rec, now):
@@ -869,8 +1033,13 @@ def best_round_trips(watch, memory, out_days, now, count=3):
         home = ways_home(watch, memory, d, now)
         if home:
             combos.append((rec["best"]["price"] + home[0][0], d, home[0][1], rec["best"], home[0][2]))
-    combos.sort(key=lambda c: (c[0], c[1]))
-    return combos[:count]
+    combos.sort(key=lambda c: (c[0], c[1], c[4] is not None))
+    seen, keep = set(), []
+    for c in combos:  # one line per pair of dates, the cheaper way of booking it
+        if (c[1], c[2]) not in seen:
+            seen.add((c[1], c[2]))
+            keep.append(c)
+    return keep[:count]
 
 
 FONT = ("font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,"
@@ -889,7 +1058,7 @@ def steal_email(watch, steals, now, tz, memory=None, out_days=()):
     top = steals[0]
     o = top["best"]
     if all(s.get("rt_only") for s in steals):
-        back = top["home"][0][1] if top["home"] else None
+        back = top["home"][0][1] if top["home"] else top.get("back")
         subject = (f"🚨 Round trip {money(top['total'])}: {o['origin']}→{o['destination']} {day_str(top['day'])}"
                    + (f" to {day_str(back)}" if back else "") + f" ({airline(o)})")
         if len(steals) > 1:
@@ -904,9 +1073,13 @@ def steal_email(watch, steals, now, tz, memory=None, out_days=()):
     html = [f'<div style="{FONT}"><p style="margin:0 0 12px"><b>{escape(watch["name"])}</b></p>']
     for s in steals[:MAX_CARDS]:
         o = s["best"]
-        link = search_url(s["day"], o["origin"], o["destination"], watch["max_stops"])
+        link = (round_trip_url(s["day"], s["back"], o["origin"], o["destination"], watch["max_stops"])
+                if s.get("real_rt") else search_url(s["day"], o["origin"], o["destination"], watch["max_stops"]))
         extra = []
-        if s["base"].get("low"):
+        if s.get("real_rt") and s["base"].get("low"):
+            extra.append(f"These dates over the past {s['base']['days']} days ({o['origin']}⇄{o['destination']}, "
+                         f"round trip): lowest {money(s['base']['low'])}, typically {money(s['base']['median'])}.")
+        elif s["base"].get("low"):
             extra.append(f"This day over the past {s['base']['days']} days ({o['origin']}→{o['destination']}): "
                          f"lowest {money(s['base']['low'])}, typically {money(s['base']['median'])}.")
         if s["nonstop"] and o["stops"]:
@@ -918,13 +1091,16 @@ def steal_email(watch, steals, now, tz, memory=None, out_days=()):
         if home:
             extra.append("Cheapest ways home: " + "; ".join(home) + ".")
             extra.append(f"Round trip from {money(s['total'])} as two one-ways.")
-        headline = f"{day_str(s['day'])}: {money(s['price'])} one way to {place(o['destination'])}"
+        headline = (f"{day_str(s['day'])} → {day_str(s['back'])}: {money(s['price'])} round trip to "
+                    f"{place(o['destination'])}" if s.get("real_rt")
+                    else f"{day_str(s['day'])}: {money(s['price'])} one way to {place(o['destination'])}")
         text += [headline, flight_line(o), *("Why: " + r for r in s["reasons"]), *extra,
                  f"Google Flights: {link}", ""]
         html.append(
             f'<div style="{CARD}">'
             f'<div style="font-size:15px;font-weight:600">{escape(day_str(s["day"]))} '
-            f'to {escape(place(o["destination"]))}</div>'
+            + (f'→ {escape(day_str(s["back"]))} ' if s.get("real_rt") else "")
+            + f'to {escape(place(o["destination"]))}</div>'
             f'<div style="font-size:30px;font-weight:700;margin:2px 0">'
             f'{money(s["total"] if s.get("rt_only") else s["price"])} '
             f'<span style="font-size:14px;font-weight:400;color:#666">'
@@ -1013,14 +1189,17 @@ def overview_email(kind, watch, memory, out_days, back_days, now, tz, repo):
                     f'<span style="{MUTED}">{escape(flight_line(rec["best"]))}</span></div>')
     html.append("</div>")
     if trips:
-        text += ["", "Cheapest round trips right now (two one-ways):"]
+        text += ["", "Cheapest round trips right now:"]
         html.append(f'<div style="{CARD}"><div style="font-weight:600;margin-bottom:6px">'
-                    f"Cheapest round trips right now (two one-ways)</div>")
+                    f"Cheapest round trips right now</div>")
         for total, d_out, d_back, a, b in trips:
             nights = (d_back - d_out).days
             line = f"{day_str(d_out)} → {day_str(d_back)} ({nights} nights): {money(total)}"
-            legs = (f"Out {money(a['price'])} {a['origin']}→{a['destination']} {airline(a)}, {stops_word(a)} · "
-                    f"Back {money(b['price'])} {b['origin']}→{b['destination']} {airline(b)}, {stops_word(b)}")
+            legs = (f"One round-trip ticket · out {a['origin']}→{a['destination']} {airline(a)}, {stops_word(a)}"
+                    if b is None else
+                    f"Two one-ways · out {money(a['price'])} {a['origin']}→{a['destination']} {airline(a)}, "
+                    f"{stops_word(a)} · back {money(b['price'])} {b['origin']}→{b['destination']} {airline(b)}, "
+                    f"{stops_word(b)}")
             text += ["  " + line, "    " + legs]
             html.append(f'<div style="margin:4px 0"><b>{escape(line)}</b><br>'
                         f'<span style="{MUTED}">{escape(legs)}</span></div>')
@@ -1068,11 +1247,12 @@ def latest_markdown(watches, state, now, tz):
         out += [f"## {watch['name']}", ""]
         trips = best_round_trips(watch, memory, out_days, now, count=5)
         if trips:
-            out += ["### Cheapest round trips (two one-ways)", "",
+            out += ["### Cheapest round trips", "",
                     "| Out | Back | Total | Out flight | Back flight |", "|---|---|---|---|---|"]
             for total, d_out, d_back, a, b in trips:
                 out.append(f"| {day_str(d_out)} | {day_str(d_back)} | **{money(total)}** | "
-                           f"{money(a['price'])} {flight_line(a)} | {money(b['price'])} {flight_line(b)} |")
+                           + (f"{flight_line(a)} | one round-trip ticket |" if b is None else
+                              f"{money(a['price'])} {flight_line(a)} | {money(b['price'])} {flight_line(b)} |"))
             out.append("")
         deals = hidden_deals(watch, memory, out_days, now) if hidden_beyond(watch) else []
         if deals:
@@ -1657,8 +1837,14 @@ def suggested_steal(watch, memory, out_days, now):
     trips = best_round_trips(watch, memory, out_days, now, count=1)
     if not trips:
         return None
-    _, d_out, d_back, _, _ = trips[0]
+    _, d_out, d_back, _, home = trips[0]
     days = memory.get("days", {})
+    if home is None:  # a real round-trip fare: use Google's round-trip history for those dates
+        base = rt_baseline(days.get(f"rt|{d_out.isoformat()}|{d_back.isoformat()}"))
+        if not base.get("p25"):
+            return None
+        return {"price": int((base["low"] + base["p25"]) / 2 // 10 * 10), "typical": base["median"],
+                "low": base["low"], "now": trips[0][0], "out": d_out, "back": d_back}
     a, b = baseline(days.get(f"out|{d_out.isoformat()}")), baseline(days.get(f"back|{d_back.isoformat()}"))
     if not (a.get("p25") and b.get("p25")):
         return None
@@ -1736,6 +1922,25 @@ def _leg_html(label, o, day, watch):
             f'<td style="padding:8px 0;border-top:1px solid {LINE};text-align:right;vertical-align:middle">'
             f'<a href="{escape(link)}" style="color:{ACCENT};font-weight:600;font-size:13px;text-decoration:none">'
             f"View&nbsp;→</a></td></tr>")
+
+
+def _rt_leg_html(o, d_out, d_back, watch):
+    link = round_trip_url(d_out, d_back, o["origin"], o["destination"], watch["max_stops"])
+    lands = clock(o["lands"]) + (" +1" if o["next_day"] else "")
+    return (f'<tr><td style="padding:8px 0;border-top:1px solid {LINE};vertical-align:top;width:58px;'
+            f'color:{SOFT};font-size:13px">Out</td>'
+            f'<td style="padding:8px 0;border-top:1px solid {LINE}">'
+            f'<div style="font-weight:600">{escape(day_str(d_out))} · {escape(o["origin"])} → {escape(o["destination"])}</div>'
+            f'<div style="color:{SOFT};font-size:13px">{escape(airline(o))} · {escape(stops_str(o))} · '
+            f'{escape(clock(o["leaves"]))} → {escape(lands)} · {escape(length(o["minutes"]))}</div></td>'
+            f'<td rowspan="2" style="padding:8px 0;border-top:1px solid {LINE};text-align:right;vertical-align:middle">'
+            f'<a href="{escape(link)}" style="color:{ACCENT};font-weight:600;font-size:13px;text-decoration:none">'
+            f"View&nbsp;→</a></td></tr>"
+            f'<tr><td style="padding:8px 0;border-top:1px solid {LINE};color:{SOFT};font-size:13px">Back</td>'
+            f'<td style="padding:8px 0;border-top:1px solid {LINE}"><div style="font-weight:600">'
+            f'{escape(day_str(d_back))} · {escape(o["destination"])} → {escape(o["origin"])}</div>'
+            f'<div style="color:{SOFT};font-size:13px">Pick the flight home on Google Flights; '
+            f"the price above includes it</div></td></tr>")
 
 
 def _mailer(watch):
@@ -1863,20 +2068,27 @@ def trip_email(kind, watch, memory, out_days, back_days, now, tz, repo):
         total, d_out, d_back, a, b = trips[0]
         hero = (f'<div style="font-size:34px;font-weight:800;letter-spacing:-.01em">{money(total)}'
                 f'<span style="font-size:14px;font-weight:500;color:{SOFT}"> round trip, per person</span></div>'
-                f'<div style="color:{SOFT};font-size:13px">{(d_back - d_out).days} nights · booked as two one-ways</div>'
+                f'<div style="color:{SOFT};font-size:13px">{(d_back - d_out).days} nights · '
+                + ("one round-trip ticket" if b is None else "booked as two one-ways") + '</div>'
                 f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:10px">'
-                f'{_leg_html("Out", a, d_out, watch)}{_leg_html("Back", b, d_back, watch)}</table>'
+                + (_rt_leg_html(a, d_out, d_back, watch) if b is None
+                   else _leg_html("Out", a, d_out, watch) + _leg_html("Back", b, d_back, watch)) + '</table>'
                 + _stats_html(tip, total))
         rows.append(_section("Cheapest right now", hero))
-        text += ["", f"CHEAPEST RIGHT NOW: {money(total)} round trip ({(d_back - d_out).days} nights, two one-ways)",
-                 f"  Out  {day_str(d_out)}: {money(a['price'])} {flight_line(a)}",
-                 f"  Back {day_str(d_back)}: {money(b['price'])} {flight_line(b)}"]
+        if b is None:
+            text += ["", f"CHEAPEST RIGHT NOW: {money(total)} round trip ({(d_back - d_out).days} nights, one ticket)",
+                     f"  Out  {day_str(d_out)}: {flight_line(a)}", f"  Back {day_str(d_back)}"]
+        else:
+            text += ["", f"CHEAPEST RIGHT NOW: {money(total)} round trip ({(d_back - d_out).days} nights, two one-ways)",
+                     f"  Out  {day_str(d_out)}: {money(a['price'])} {flight_line(a)}",
+                     f"  Back {day_str(d_back)}: {money(b['price'])} {flight_line(b)}"]
         if tip:
             text.append(f"  60-day low {money(tip['low'])}, typical {money(tip['typical'])}")
         if len(trips) > 1:
             more = "".join(
                 f'<tr><td style="padding:7px 0;border-top:1px solid {LINE}">{escape(day_str(o))} → {escape(day_str(r))}'
-                f' <span style="color:{SOFT};font-size:13px">({escape(airline(x))} / {escape(airline(y))})</span></td>'
+                f' <span style="color:{SOFT};font-size:13px">({escape(airline(x))}'
+                f'{"" if y is None else " / " + escape(airline(y))})</span></td>'
                 f'<td style="padding:7px 0;border-top:1px solid {LINE};text-align:right;font-weight:700">{money(t)}</td></tr>'
                 for t, o, r, x, y in trips[1:])
             rows.append(_section("Other dates", f'<table role="presentation" width="100%" cellpadding="0" '
@@ -2237,6 +2449,8 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
     ok = remember(memory, results, now)
     read, due = refresh_baselines(watch, memory, out_days, now, settings, fetch, deadline,
                                   back_days if watch["email_settings"] else ())
+    pairs = rt_pairs(watch, out_days, back_days)
+    rt_priced, rt_missed = check_round_trips(watch, memory, pairs, now, settings, fetch, deadline) if pairs else (set(), [])
     just_checked = {f"{d}|{day.isoformat()}" for (d, day), summary, _ in results if summary is not None}
     problems = {}
     for _, summary, problem in results:
@@ -2250,10 +2464,14 @@ def run_watch(watch, settings, state, now, dry_run, fetch=fetch_payload, summary
         print_table(watch, memory, out_days, back_days, now)
     for price, d, rec in cheapest_days(memory, "out", out_days, now, count=5):
         print(f"    {day_str(d)}: {money(price)} · {flight_line(rec['best'])}")
-    for total, d_out, d_back, _, _ in best_round_trips(watch, memory, out_days, now):
-        print(f"    round trip {day_str(d_out)} → {day_str(d_back)}: {money(total)}")
+    if pairs:
+        print(f"  Round-trip tickets: {len(rt_priced)} priced"
+              + ("" if not rt_missed else f", {len(rt_missed)} missed ({rt_missed[0]})"))
+    for total, d_out, d_back, _, b in best_round_trips(watch, memory, out_days, now):
+        print(f"    round trip {day_str(d_out)} → {day_str(d_back)}: {money(total)}"
+              + (" (one ticket)" if b is None else " (two one-ways)"))
 
-    steals = find_steals(watch, memory, out_days, now, just_checked)
+    steals = find_steals(watch, memory, out_days, now, just_checked) + find_rt_steals(watch, memory, now, rt_priced)
     news = [s for s in steals if is_news(memory, s)]
     for s in steals:
         tag = "NEW" if s in news else "already alerted"

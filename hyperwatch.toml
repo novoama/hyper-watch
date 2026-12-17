@@ -33,6 +33,10 @@ monthly_run_cap = 0
 #  prefer_margin             a round trip using another airport only alerts if it's
 #                            at least this many dollars cheaper than the best one
 #                            from prefer_airport
+#  round_trip_search         also price real round-trip tickets (abroad these are often
+#                            far cheaper than two one-ways). Empty = on for watches with
+#                            6 or fewer out/back date pairs, like the Korea trip
+#  out_every_minutes / back_every_minutes  re-price each day this often for this watch
 # ================================================================
 
 # Ended Nov 17 (switched to weekend trips early): any December trip of 3 to 10 nights.
@@ -145,4 +149,6 @@ return_between = ["2026-12-20", "2027-02-22"]
 nights = [2, 7]
 max_stops = 1
 max_hours = 10
+out_every_minutes = 60    # Dec 17: 60 days out is a lot of searches; each day every hour is plenty
+back_every_minutes = 180
 email_settings = true

@@ -78,12 +78,27 @@ class FakeGoogle:
         self.out, self.back, self.confirm_price = {}, {}, {}
         self.calls, self.fail_all, self.fail_first = [], False, set()
         self.skiplag, self.skiplag_calls = {}, []
+        self.rt, self.rt_calls, self.rt_history, self.empty_first = {}, [], None, 0
 
     def __call__(self, tfs):
         raw = base64.b64decode(tfs)
         day = date.fromisoformat(re.search(rb"\d{4}-\d{2}-\d{2}", raw).group().decode())
         codes = [c.decode() for c in re.findall(rb"\x12\x03([A-Z]{3})", raw)]
         direction = "out" if codes[0] in NYC else "back"
+        if self.empty_first:  # Google's "normal page, no flights" answer
+            self.empty_first -= 1
+            return fake_page()
+        if raw.endswith(b"\x98\x01\x01"):  # a round-trip ticket: priced as the whole trip
+            back = date.fromisoformat(re.findall(rb"\d{4}-\d{2}-\d{2}", raw)[1].decode())
+            single = len(codes) == 4
+            self.rt_calls.append((day, back, "history" if single and not raw.endswith(b"\x88\x01\x01\x98\x01\x01")
+                                  else "sweep"))
+            if self.fail_all:
+                raise hw.Withheld("Google withheld the results")
+            price = self.rt.get((day, back), self.out.get(day, self.default_out) + self.back.get(back, self.default_back))
+            hist = self.rt_history if single and not raw.endswith(b"\x88\x01\x01\x98\x01\x01") else None
+            return fake_page(other=[fake_option(price, "EWR", "SJU", carrier="United", minutes=240)],
+                             history=hist, today=price)
         hidden = raw.endswith(b"\x88\x01\x01\x98\x01\x02")
         kind = "sweep" if len(codes) > 2 else ("confirm" if hidden else "history")
         if "STT" in codes:  # a skiplag search: tickets past San Juan
@@ -472,6 +487,33 @@ def main():
     ch, _, _, _ = hw.parse_settings(["skiplag off"], date(2026, 12, 15))
     check("skiplag can be turned off by email", ch == {"hidden_city": False}, ch)
 
+    # 6g. Real round-trip tickets (Mark's Korea trip: $723 round trip vs $503 + $539 one-ways)
+    fixed = CONFIG.replace('depart_between = ["2026-12-01", "2026-12-31"]', 'depart_between = ["2026-12-21", "2026-12-21"]') \
+                  .replace('return_between = ["2026-12-03", "2027-01-10"]', 'return_between = ["2026-12-31", "2026-12-31"]') \
+                  .replace("steal_round_trip = 180\n", "")
+    boxr = Sandbox(fixed)
+    boxr.google.default_out, boxr.google.default_back = 503, 539
+    boxr.google.rt[(date(2026, 12, 21), date(2026, 12, 31))] = 723
+    boxr.google.rt_history = (700, 1000)
+    code, sent = boxr.run(at(11, 17, 3, 4))
+    check("a watch with one pair of dates also prices the real round-trip ticket",
+          any(k == "sweep" for _, _, k in boxr.google.rt_calls) and any(k == "history" for _, _, k in boxr.google.rt_calls),
+          boxr.google.rt_calls)
+    hello = [s for s in sent if s[0].startswith("✈️ Now watching")]
+    check("and shows that fare, not the two one-ways added up",
+          hello and "$723" in hello[0][1] and "one round-trip ticket" in hello[0][1].lower() and "$1,042" not in hello[0][1],
+          hello[0][1][:500] if hello else [s[0] for s in sent])
+    boxr.google.rt[(date(2026, 12, 21), date(2026, 12, 31))] = 610   # 13% under its $700 round-trip low
+    code, sent = boxr.run(at(11, 17, 3, 34))
+    check("a round-trip fare well under its own 60-day low sends a round-trip alert",
+          len(sent) == 1 and sent[0][0].startswith("🚨 Round trip $610") and "Thu, Dec 31" in sent[0][0]
+          and "lowest round-trip price" in sent[0][1], [s[0] for s in sent])
+    boxe = Sandbox()
+    boxe.google.empty_first = 3
+    code, sent = boxe.run(at(11, 16, 21))
+    check("a page that loads with no flights is tried again, not taken as 'no flights'",
+          "Tue, Dec 1: $140" in (sent[0][1] if sent else ""), [s[0] for s in sent])
+
     # 7. Under that day's own 60-day low (a pricey holiday day, nowhere near the $75 mark)
     box2 = Sandbox()
     box2.google.default_out, box2.google.history = 420, (380, 700)
@@ -618,7 +660,7 @@ def main():
     check("it sends one price-check email once that time arrives, with your note on top",
           len(sent) == 1 and sent[0][0] == "✈️ Price check: NYC → Puerto Rico, December"
           and sent[0][1].startswith("Decide on the longer trip by Nov 20.") and "(2 nights): $310" in sent[0][1]
-          and "Out $140 JFK→SJU JetBlue, 1 stop · Back $170 SJU→EWR United, nonstop" in sent[0][1], str(sent)[:500])
+          and "Two one-ways · out $140 JFK→SJU JetBlue, 1 stop · back $170 SJU→EWR United, nonstop" in sent[0][1], str(sent)[:500])
     code, sent = box11.run(at(11, 19, 24))
     check("and doesn't repeat it", not sent, str([s[0] for s in sent]))
     code, sent = box11.run(at(11, 19, 25), "--summary-now")
