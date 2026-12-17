@@ -155,6 +155,7 @@ class Sandbox:
         hw.DATA_DIR = self.dir / "data"
         hw.STATE_PATH = hw.DATA_DIR / "state.json"
         hw.LATEST_PATH = hw.DATA_DIR / "latest.md"
+        hw.HEALTH_PATH = hw.DATA_DIR / "health.json"
         self.sent, self.to, self.switched_off = [], [], 0
         hw.tell = lambda subject, text, html, to=None: (self.sent.append((subject, text, html)), self.to.append(to), True)[2]
         hw.switch_off = lambda: setattr(self, "switched_off", self.switched_off + 1)
@@ -513,6 +514,26 @@ def main():
     code, sent = boxe.run(at(11, 16, 21))
     check("a page that loads with no flights is tried again, not taken as 'no flights'",
           "Tue, Dec 1: $140" in (sent[0][1] if sent else ""), [s[0] for s in sent])
+
+    # 6h. health.json: a major block is most searches failing for 3 hours
+    import json as _json
+    boxk = Sandbox()
+    boxk.run(at(11, 16, 21))
+    hl = _json.loads(hw.HEALTH_PATH.read_text())
+    check("health.json says prices are coming back", hl["major_block"] is False and hl["this_check"]["priced"] > 0
+          and hl["watches"]["NYC → Puerto Rico, December"]["last_priced"], hl)
+    boxk.google.fail_all = True
+    for i in range(1, 40):
+        boxk.run(at(11, 16, 21, 4) + timedelta(minutes=5 * i))
+    hl = _json.loads(hw.HEALTH_PATH.read_text())
+    check("after 3 hours of failed searches it reports a major block, with when it started",
+          hl["major_block"] is True and hl["major_block_since"], hl)
+    boxk.google.fail_all = False
+    boxk.run(at(11, 16, 21, 4) + timedelta(minutes=5 * 40))
+    for i in range(41, 80):
+        boxk.run(at(11, 16, 21, 4) + timedelta(minutes=5 * i))
+    hl = _json.loads(hw.HEALTH_PATH.read_text())
+    check("and clears it once prices come back", hl["major_block"] is False and hl["last_block_ended"], hl)
 
     # 7. Under that day's own 60-day low (a pricey holiday day, nowhere near the $75 mark)
     box2 = Sandbox()

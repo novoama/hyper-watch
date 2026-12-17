@@ -57,6 +57,7 @@ CONFIG_PATH = ROOT / "hyperwatch.toml"
 DATA_DIR = ROOT / "hyperwatch_data"  # lives on the hyperwatch-data branch, not on main
 STATE_PATH = DATA_DIR / "state.json"
 LATEST_PATH = DATA_DIR / "latest.md"
+HEALTH_PATH = DATA_DIR / "health.json"  # a small public status file a chat routine reads (no emails)
 WORKFLOW_FILE = "hyperwatch.yml"
 URL = "https://www.google.com/travel/flights"
 
@@ -800,9 +801,29 @@ def check_round_trips(watch, memory, pairs, now, settings, fetch, deadline):
         tfs = round_trip_tfs(date.fromisoformat(a), date.fromisoformat(b), [o["origin"]], [o["destination"]],
                              watch["max_stops"], hide_self_transfer=False)
         payload, _ = load_one(tfs, settings["tries"], fetch, deadline)
-        if payload is not None:
-            bases[pair_of(o)] = {"at": iso(now), **(price_history(payload) or {})}
+        if payload is None:
+            continue
+        hist = price_history(payload)
+        if hist:
+            bases[pair_of(o)] = {"at": iso(now), **hist}
+        else:  # no history on this load: try again within the hour, and log what came back
+            bases[pair_of(o)] = {"at": iso(now - timedelta(hours=BASELINE_HOURS) + timedelta(hours=1))}
+            print(f"  ? no round-trip price history for {pair_of(o)}: {describe_box(payload)}")
     return priced, problems
+
+
+def describe_box(payload):
+    """A short sketch of where Google's price-history box should be, for the run log."""
+    def sketch(x, depth=0):
+        if isinstance(x, list):
+            if depth >= 2:
+                return f"[{len(x)}]"
+            return "[" + ",".join(sketch(y, depth + 1) for y in x[:12]) + ("…" if len(x) > 12 else "") + "]"
+        return "n" if x is None else type(x).__name__[0]
+    try:
+        return f"len {len(payload)}; [5]={sketch(payload[5])}"
+    except Exception as e:
+        return f"unreadable ({type(e).__name__})"
 
 
 def rt_baseline(rec):
@@ -2529,6 +2550,53 @@ def check_health(state, ok, tried, now, tz):
         state["health"] = {}
 
 
+MAJOR_BLOCK_HOURS = 3      # a "major block": over this long ...
+MAJOR_BLOCK_SHARE = 0.5    # ... fewer than half the searches came back with prices
+
+
+def write_health(state, ok, tried, now, watches):
+    """health.json on the hyperwatch-data branch: is Google letting the watch see prices?
+    major_block is true when, over the last 3 hours of checks, fewer than half the searches
+    came back priced. Mark asked to hear about that in his chat, never by email."""
+    log = [e for e in state.get("health_log", [])
+           if (parse_iso(e["at"]) or now) > now - timedelta(hours=MAJOR_BLOCK_HOURS)]
+    if tried:
+        log.append({"at": iso(now), "searches": tried, "priced": ok})
+    state["health_log"] = log
+    searches, priced = sum(e["searches"] for e in log), sum(e["priced"] for e in log)
+    share = priced / searches if searches else None
+    span = (now - parse_iso(log[0]["at"])).total_seconds() / 3600 if log else 0
+    major = bool(share is not None and share < MAJOR_BLOCK_SHARE and span >= MAJOR_BLOCK_HOURS - 0.25)
+    block = state.setdefault("major_block", {})
+    if major and not block.get("since"):
+        block["since"] = iso(parse_iso(log[0]["at"]) or now)
+    elif not major and share is not None and share >= MAJOR_BLOCK_SHARE:
+        if block.get("since"):
+            block["ended"] = iso(now)
+        block.pop("since", None)
+    per_watch = {}
+    for w in watches:
+        days = state.get("watches", {}).get(w["id"], {}).get("days", {})
+        stamps = [r["checked"] for k, r in days.items() if not k.startswith("hid|") and r.get("best") and r.get("checked")]
+        per_watch[w["name"]] = {"last_priced": max(stamps) if stamps else None, "paused": bool(w["paused"])}
+    health = {
+        "updated": iso(now),
+        "this_check": {"searches": tried, "priced": ok},
+        "last_3_hours": {"checks": len(log), "searches": searches, "priced": priced,
+                         "priced_share": round(share, 3) if share is not None else None},
+        "major_block": major,
+        "major_block_since": block.get("since"),
+        "last_block_ended": block.get("ended"),
+        "rule": "major_block = fewer than half of searches priced over the last 3 hours of checks",
+        "watches": per_watch,
+    }
+    try:
+        DATA_DIR.mkdir(exist_ok=True)
+        HEALTH_PATH.write_text(json.dumps(health, indent=1) + "\n", encoding="utf-8")
+    except OSError as e:
+        print(f"! Couldn't write health.json ({e})")
+
+
 def over_monthly_cap(state, settings, now):
     """Count this month's runs; past the cap, pause the schedule so the other watchers that
     share your free GitHub minutes keep running."""
@@ -2608,6 +2676,7 @@ def run(args, fetch, now):
     for gone in set(state.get("watches", {})) - {w["id"] for w in watches}:
         del state["watches"][gone]  # a renamed or removed watch
     check_health(state, ok, tried, now, settings["tz"])
+    write_health(state, ok, tried, now, watches)
     state["last_run"] = iso(now)
     state["finished"] = all_over
     save_state(state)

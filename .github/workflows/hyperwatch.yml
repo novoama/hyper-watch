@@ -103,6 +103,7 @@ jobs:
               git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
               git add state.json
               if [ -f latest.md ]; then git add latest.md; fi
+              if [ -f health.json ]; then git add health.json; fi
               git commit --quiet -m "Hyper Watch prices $(date -u +'%Y-%m-%d %H:%M') UTC"
               git push --quiet --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" hyperwatch-data
             ) && echo "Saved." || echo "! Couldn't save memory this time."
