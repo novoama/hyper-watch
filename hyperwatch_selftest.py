@@ -523,7 +523,16 @@ def main():
     check("health.json says prices are coming back", hl["major_block"] is False and hl["this_check"]["priced"] > 0
           and hl["watches"]["NYC → Puerto Rico, December"]["last_priced"], hl)
     boxk.google.fail_all = True
-    for i in range(1, 40):
+    for i in range(1, 8):
+        boxk.run(at(11, 16, 21, 4) + timedelta(minutes=5 * i))
+    hl = _json.loads(hw.HEALTH_PATH.read_text())
+    check("half an hour of failures isn't called a major block yet", hl["major_block"] is False, hl)
+    for i in range(8, 14):
+        boxk.run(at(11, 16, 21, 4) + timedelta(minutes=5 * i))
+    hl = _json.loads(hw.HEALTH_PATH.read_text())
+    check("an hour of mostly failed searches is a major block, without waiting the full 3 hours",
+          hl["major_block"] is True and hl["last_3_hours"]["priced_share"] < 0.5, hl)
+    for i in range(14, 40):
         boxk.run(at(11, 16, 21, 4) + timedelta(minutes=5 * i))
     hl = _json.loads(hw.HEALTH_PATH.read_text())
     check("after 3 hours of failed searches it reports a major block, with when it started",

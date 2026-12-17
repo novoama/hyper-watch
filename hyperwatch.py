@@ -2552,6 +2552,7 @@ def check_health(state, ok, tried, now, tz):
 
 MAJOR_BLOCK_HOURS = 3      # a "major block": over this long ...
 MAJOR_BLOCK_SHARE = 0.5    # ... fewer than half the searches came back with prices
+MAJOR_BLOCK_MIN_HOURS = 1  # after a restart, an hour of checks is enough to call it
 
 
 def write_health(state, ok, tried, now, watches):
@@ -2566,7 +2567,7 @@ def write_health(state, ok, tried, now, watches):
     searches, priced = sum(e["searches"] for e in log), sum(e["priced"] for e in log)
     share = priced / searches if searches else None
     span = (now - parse_iso(log[0]["at"])).total_seconds() / 3600 if log else 0
-    major = bool(share is not None and share < MAJOR_BLOCK_SHARE and span >= MAJOR_BLOCK_HOURS - 0.25)
+    major = bool(share is not None and share < MAJOR_BLOCK_SHARE and span >= MAJOR_BLOCK_MIN_HOURS - 0.1)
     block = state.setdefault("major_block", {})
     if major and not block.get("since"):
         block["since"] = iso(parse_iso(log[0]["at"]) or now)
@@ -2582,12 +2583,13 @@ def write_health(state, ok, tried, now, watches):
     health = {
         "updated": iso(now),
         "this_check": {"searches": tried, "priced": ok},
-        "last_3_hours": {"checks": len(log), "searches": searches, "priced": priced,
-                         "priced_share": round(share, 3) if share is not None else None},
+        "last_3_hours": {"checks": len(log), "hours_of_checks": round(span, 2), "searches": searches,
+                         "priced": priced, "priced_share": round(share, 3) if share is not None else None},
         "major_block": major,
         "major_block_since": block.get("since"),
         "last_block_ended": block.get("ended"),
-        "rule": "major_block = fewer than half of searches priced over the last 3 hours of checks",
+        "rule": "major_block = fewer than half of searches priced over the last 3 hours of checks "
+                "(judged once at least 1 hour of checks is logged)",
         "watches": per_watch,
     }
     try:
