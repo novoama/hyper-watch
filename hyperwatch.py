@@ -68,6 +68,7 @@ SETTINGS_DEFAULTS = {
     "out_every_minutes": 0,    # trips out are re-priced this often (0 = every run)
     "back_every_minutes": 90,  # trips home are re-priced this often
     "max_searches_per_run": 0, # at most this many searches per run, stalest first (0 = no limit)
+    "retry_after_minutes": 0,  # a search Google blocked waits at least this long (and its usual gap) before a retry
     "monthly_run_cap": 0,      # pause after this many runs in a month (0 = no limit)
     "timezone": "America/New_York",
     "hidden_every_minutes": 180,   # each travel day's skiplag search at most this often (it slows down by itself)
@@ -218,7 +219,8 @@ def load_config(path=None, overrides=None, strict=False):
                 "hidden_budget_seconds"):
         if not (_num(settings[key]) and settings[key] >= 1):
             raise ConfigError(f"[settings] {key} should be a number, 1 or more")
-    for key in ("out_every_minutes", "max_searches_per_run", "monthly_run_cap", "hidden_max_per_run"):
+    for key in ("out_every_minutes", "max_searches_per_run", "monthly_run_cap", "hidden_max_per_run",
+                "retry_after_minutes"):
         if not (_num(settings[key]) and settings[key] >= 0):
             raise ConfigError(f"[settings] {key} should be a number, 0 or more")
     try:
@@ -629,6 +631,8 @@ def plan(watch, memory, today, now, settings):
     due = []
     for direction, days in (("out", out_days), ("back", back_days)):
         for day in days:
+            if blocked_recently(memory, f"{direction}|{day.isoformat()}", now, settings, every[direction]):
+                continue
             checked = parse_iso(seen.get(f"{direction}|{day.isoformat()}", {}).get("checked"))
             age = float("inf") if checked is None else (now - checked).total_seconds() / 60
             if age >= every[direction]:
@@ -639,6 +643,19 @@ def plan(watch, memory, today, now, settings):
     return (tasks[:cap] if cap else tasks), out_days, back_days
 
 
+def blocked_recently(memory, key, now, settings, every=0):
+    """True when Google blocked this search recently, so it waits its usual gap (and at least
+    retry_after_minutes) instead of being hammered again on every 5-minute check. A blocked
+    search never comes round faster than a priced one."""
+    tried = parse_iso(memory.get("blocked", {}).get(key))
+    wait = max(settings.get("retry_after_minutes", 0), every or 0)
+    return tried is not None and (now - tried).total_seconds() / 60 < wait
+
+
+def note_blocked(memory, key, now):
+    memory.setdefault("blocked", {})[key] = iso(now)
+
+
 def remember(memory, results, now):
     """Fold this run's results into memory. -> how many searches came back."""
     days = memory.setdefault("days", {})
@@ -647,7 +664,9 @@ def remember(memory, results, now):
     ok = 0
     for (direction, day), summary, _ in results:
         if summary is None:
+            note_blocked(memory, f"{direction}|{day.isoformat()}", now)
             continue
+        memory.get("blocked", {}).pop(f"{direction}|{day.isoformat()}", None)
         ok += 1
         rec = days.setdefault(f"{direction}|{day.isoformat()}", {})
         rec["checked"] = iso(now)
@@ -669,6 +688,7 @@ def forget_past(memory, today):
     memory["days"] = {k: v for k, v in memory.get("days", {}).items() if k.split("|")[1] > stamp}
     memory["alerts"] = {k: v for k, v in memory.get("alerts", {}).items() if k > stamp}
     memory["hidden_alerts"] = {k: v for k, v in memory.get("hidden_alerts", {}).items() if k > stamp}
+    memory["blocked"] = {k: v for k, v in memory.get("blocked", {}).items() if k.split("|")[1] > stamp}
 
 
 def recent_usual(rec, now):
@@ -761,6 +781,8 @@ def check_round_trips(watch, memory, pairs, now, settings, fetch, deadline):
     for d_out, d_back in pairs:
         rec = days.get(f"rt|{d_out.isoformat()}|{d_back.isoformat()}", {})
         checked = parse_iso(rec.get("checked"))
+        if blocked_recently(memory, f"rt|{d_out.isoformat()}|{d_back.isoformat()}", now, settings, every):
+            continue
         if checked is None or (now - checked).total_seconds() / 60 >= every:
             todo.append((d_out, d_back))
     get = with_flights(fetch)
@@ -772,10 +794,12 @@ def check_round_trips(watch, memory, pairs, now, settings, fetch, deadline):
     priced, problems = set(), []
     with ThreadPoolExecutor(max_workers=int(settings["workers"])) as pool:
         for (d_out, d_back), (payload, problem) in pool.map(one, todo):
+            key = f"rt|{d_out.isoformat()}|{d_back.isoformat()}"
             if payload is None:
                 problems.append(problem)
+                note_blocked(memory, key, now)
                 continue
-            key = f"rt|{d_out.isoformat()}|{d_back.isoformat()}"
+            memory.get("blocked", {}).pop(key, None)
             rec = days.setdefault(key, {})
             best = summarize(payload, watch, "out")["best"]
             rec.update(checked=iso(now), best=best, new_low=False)

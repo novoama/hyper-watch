@@ -544,6 +544,24 @@ def main():
     hl = _json.loads(hw.HEALTH_PATH.read_text())
     check("and clears it once prices come back", hl["major_block"] is False and hl["last_block_ended"], hl)
 
+    # 6i. Scaled back (Dec 18): a blocked search waits its turn instead of running every check
+    slow = CONFIG.replace("[settings]", "[settings]\nout_every_minutes = 30\nback_every_minutes = 120\n"
+                          "retry_after_minutes = 15\nmax_searches_per_run = 12\ntries = 3", 1)
+    boxs = Sandbox(slow)
+    boxs.google.fail_all = True
+    boxs.run(at(11, 16, 21))
+    first = {(d, day) for d, day, k in boxs.google.calls if k == "sweep"}
+    boxs.google.calls.clear()
+    boxs.run(at(11, 16, 21, 9))
+    second = {(d, day) for d, day, k in boxs.google.calls if k == "sweep"}
+    check("a check runs at most 12 searches per watch", 0 < len(first) <= 12, len(first))
+    check("blocked searches aren't tried again 5 minutes later", first and not (first & second), (first & second))
+    boxs.google.fail_all = False
+    boxs.google.calls.clear()
+    boxs.run(at(11, 16, 21, 40))
+    again = {(d, day) for d, day, k in boxs.google.calls if k == "sweep"}
+    check("they come back round once their wait is over", first & again, (first, again))
+
     # 7. Under that day's own 60-day low (a pricey holiday day, nowhere near the $75 mark)
     box2 = Sandbox()
     box2.google.default_out, box2.google.history = 420, (380, 700)

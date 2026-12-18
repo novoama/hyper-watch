@@ -10,6 +10,16 @@ timezone = "America/New_York"
 
 # This repo is public, so runs don't use your free GitHub minutes. 0 = no monthly limit.
 monthly_run_cap = 0
+# Dec 18: scaled back to ease Google's blocking (Mark said yes). Checks still run every 5 minutes,
+# but each check runs far fewer searches.
+workers = 3                 # searches at once (was 6)
+tries = 3                   # loads per search before it waits for its next turn (was 7)
+out_every_minutes = 30      # each day out re-priced every 30 minutes (was every check)
+back_every_minutes = 120    # each day home every 2 hours (was 90 minutes)
+max_searches_per_run = 12   # per watch, per check, stalest first (was no limit)
+retry_after_minutes = 15    # a blocked search waits its usual gap, and at least this, before a retry
+hidden_every_minutes = 480  # skiplag: each day at most every 8 hours (was 3)
+hidden_max_per_run = 2      # skiplag searches per check, all watches together (was 6)
 
 
 # ================================================================
@@ -149,6 +159,6 @@ return_between = ["2026-12-20", "2027-02-22"]
 nights = [2, 7]
 max_stops = 1
 max_hours = 10
-out_every_minutes = 60    # Dec 17: 60 days out is a lot of searches; each day every hour is plenty
-back_every_minutes = 180
+out_every_minutes = 120   # Dec 18: scaled back to ease Google blocking (Mark said yes)
+back_every_minutes = 360
 email_settings = true
