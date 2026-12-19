@@ -1,0 +1,44 @@
+{
+ "updated": "2026-12-19T19:47:29Z",
+ "this_check": {
+  "searches": 0,
+  "priced": 0
+ },
+ "last_3_hours": {
+  "checks": 25,
+  "hours_of_checks": 2.91,
+  "searches": 354,
+  "priced": 27,
+  "priced_share": 0.076
+ },
+ "major_block": true,
+ "major_block_since": "2026-12-17T20:40:40Z",
+ "last_block_ended": null,
+ "rule": "major_block = fewer than half of searches priced over the last 3 hours of checks (judged once at least 1 hour of checks is logged)",
+ "watches": {
+  "NYC \u2192 Puerto Rico, December": {
+   "last_priced": "2026-11-18T07:52:15Z",
+   "paused": false
+  },
+  "NYC \u2192 Puerto Rico, December weekends": {
+   "last_priced": "2026-12-19T09:28:07Z",
+   "paused": false
+  },
+  "NYC \u2192 Puerto Rico, early January weekends": {
+   "last_priced": "2026-12-19T19:31:43Z",
+   "paused": false
+  },
+  "NYC \u2192 Puerto Rico, late January and February weekends": {
+   "last_priced": "2026-12-19T19:42:14Z",
+   "paused": false
+  },
+  "NYC \u2192 Korea round trip": {
+   "last_priced": "2026-12-19T19:42:14Z",
+   "paused": false
+  },
+  "NYC \u2192 Minnesota": {
+   "last_priced": "2026-12-19T19:31:43Z",
+   "paused": false
+  }
+ }
+}
