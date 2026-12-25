@@ -115,6 +115,24 @@ def _tfs_of(href):
 PRICE = re.compile(r"(?<![\w.])\$\s?(\d{1,2},\d{3}|\d{2,5})(?:\.\d\d)?(?!\d)")
 
 
+# "dropped by $40", "save $40", "$40 less": the size of a change, not a fare
+CHANGE_BEFORE = re.compile(r"(?:\bby|\bsave[sd]?|\bdown|\bdrop(?:ped)?(?: of)?|\boff|\bless than|\bunder|"
+                           r"\bup|\brose|\bincrease[sd]?(?: of)?)\s*$", re.I)
+CHANGE_AFTER = re.compile(r"^\s*(?:less|lower|cheaper|more|higher|off|drop|decrease|increase)\b", re.I)
+
+
+def fare_prices(text):
+    """Dollar amounts in a fare card that are fares, not the size of a change."""
+    found = []
+    for m in PRICE.finditer(text):
+        if CHANGE_BEFORE.search(text[max(0, m.start() - 20):m.start()]) or CHANGE_AFTER.search(text[m.end():m.end() + 15]):
+            continue
+        value = int(m.group(1).replace(",", ""))
+        if 15 <= value < 20000:
+            found.append(value)
+    return found
+
+
 class _Links(HTMLParser):
     """Collects each Google Flights link with the text inside it."""
 
@@ -147,7 +165,7 @@ def fares_in(html):
     for href, text in p.links:
         tfs = _tfs_of(href)
         trip = decode_tfs(tfs) if tfs else None
-        prices = [int(m.group(1).replace(",", "")) for m in PRICE.finditer(text)]
+        prices = fare_prices(text)
         if not (trip and prices):
             continue
         legs = trip["legs"]

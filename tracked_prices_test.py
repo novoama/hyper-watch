@@ -81,6 +81,71 @@ def main():
     hw.alert_tracked(w, cheaper, state, now)
     check("but sent again when a trip gets $10+ cheaper", len(sent) == 2, sent)
 
+    # ---- harder mails ------------------------------------------------------------------
+    o, b = date(2027, 2, 5), date(2027, 2, 8)
+    check("a card that says how much the price dropped uses the fare, not the drop",
+          [f["price"] for f in tp.fares_in(f'<a href="{link(o, b, ["EWR"], ["SJU"])}">EWR–SJU $139 · down $45</a>')] == [139])
+    check("a broken tfs in a link is skipped",
+          tp.fares_in('<a href="https://www.google.com/travel/flights?tfs=%%%not-base64">$99</a>') == [])
+    check("random protobuf-looking text isn't read as a trip", tp.decode_tfs("AAAA") is None and tp.decode_tfs("") is None)
+    check("links to other sites are ignored", tp.fares_in('<a href="https://evil.example/travel/flights?tfs=' +
+          link(o, b, ["EWR"], ["SJU"]).split("tfs=")[1] + '">$99</a>') == [])
+    check("a price outside any fare link is ignored", tp.fares_in(f'<p>$49</p><a href="{link(o, b, ["EWR"], ["SJU"])}">See flights</a>') == [])
+    check("other currencies are ignored", tp.fares_in(f'<a href="{link(o, b, ["EWR"], ["SJU"])}">€99</a>') == [])
+    check("a one-way fare never counts as a round trip",
+          not tp.steals(tp.fares_in(card(89, o, b, ["EWR"], ["SJU"]).replace(link(o, b, ["EWR"], ["SJU"]),
+                                    link(o, None, ["EWR"], ["SJU"]))), w, date(2026, 12, 25)))
+    check("more stops than the watch allows are dropped",
+          not tp.steals(tp.fares_in(card(99, o, b, ["EWR"], ["SJU"], stops=2)), w, date(2026, 12, 25)))
+    check("a trip to an airport the watch doesn't cover is dropped",
+          not tp.steals(tp.fares_in(card(99, o, b, ["EWR"], ["STT"])), w, date(2026, 12, 25)))
+    check("past trips are dropped", not tp.steals(tp.fares_in(card(99, o, b, ["EWR"], ["SJU"])), w, date(2027, 2, 6)))
+    check("San Sebastián week stays excluded",
+          not any(tp.steals(tp.fares_in(card(99, date(2027, 1, d), date(2027, 1, d + 3), ["EWR"], ["SJU"])), x, date(2026, 12, 25))
+                  for x in watches for d in (21, 22)))
+    check("a watch with no steal price never alerts", tp.steals(fares, dict(w, steal_round_trip=None), date(2026, 12, 25)) == [])
+    check("an empty or odd email doesn't crash", tp.fares_in("") == [] and tp.fares_in("<a><a>$5</a>") == []
+          and tp.fares_in("<html>" + "<a href='x'>" * 500) == [])
+    plain = EmailMessage()
+    plain["From"] = "noreply-travel@google.com"
+    plain.set_content("Prices dropped: $99")
+    check("a text-only email reads as no fares", tp.html_of(plain) == "")
+    fwd = EmailMessage()
+    fwd["From"] = "someone@gmail.com"
+    fwd["Authentication-Results"] = "mx.google.com; dkim=pass header.i=@gmail.com; dmarc=pass header.from=gmail.com"
+    check("a forwarded copy from anyone else is not trusted", not tp.from_google(fwd, hw.mail_is_genuine))
+
+    # ---- end to end with a fake mailbox: one steal email, the mail marked read, nothing else
+    import os, tempfile
+    from pathlib import Path
+    real = msg.as_bytes()
+
+    class FakeBox:
+        flagged = []
+        def __init__(self, *a, **k): pass
+        def login(self, *a): pass
+        def select(self, *a): pass
+        def search(self, *a): return "OK", [b"1 2 3"]
+        def fetch(self, num, what):
+            mails = {b"1": real, b"2": fake.as_bytes(), b"3": b"not an email at all"}
+            return "OK", [(b"x", mails[num])]
+        def store(self, num, *a): FakeBox.flagged.append(num)
+        def logout(self): pass
+
+    hw.imaplib.IMAP4_SSL = FakeBox
+    os.environ.update(EMAIL_FROM="alerts@example.com", EMAIL_APP_PASSWORD="x", EMAIL_TO="me@example.com")
+    sent.clear()
+    st = {}
+    settings2 = dict(settings, tracked_prices_mail=True)
+    n = hw.check_tracked_mail(watches, st, datetime(2026, 12, 25, 15, tzinfo=timezone.utc), settings2)
+    check("reads the real mail, skips the fake and the junk, marks all three read",
+          n == 6 and sorted(FakeBox.flagged) == [b"1", b"2", b"3"], (n, FakeBox.flagged))
+    check("sends one steal email per watch that has steals",
+          len(sent) == 1 and "late January" in sent[0][0], [x[0] for x in sent])
+    off = dict(settings, tracked_prices_mail=False)
+    check("does nothing while tracked_prices_mail is off",
+          hw.check_tracked_mail(watches, {}, datetime(2026, 12, 25, 15, tzinfo=timezone.utc), off) == 0)
+
     print("\nSelf-test " + ("passed." if not failures else f"FAILED ({len(failures)})"))
     return 1 if failures else 0
 
