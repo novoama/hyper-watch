@@ -76,6 +76,8 @@ SETTINGS_DEFAULTS = {
     "hidden_budget_seconds": 12,
     "paused_until": "",        # "2026-12-28 08:00" (your time): no Google searches at all before then
     "check_every_minutes": 0,  # search at most this often, however often the workflow wakes (0 = every check)
+    "tracked_prices_mail": False,  # also read Google Flights' own Track prices emails (see tracked_prices.py)
+    "google_searches": True,       # false = no searches of Google's pages at all, only the emails above
 }
 WATCH_DEFAULTS = {
     "nights": [2, 10],
@@ -2227,6 +2229,76 @@ def describe(changes):
     return words
 
 
+def check_tracked_mail(watches, state, now, settings):
+    """Google Flights' Track prices emails in the EMAIL_FROM mailbox -> steal emails, under
+    each watch's own rules. -> how many fares were read"""
+    import tracked_prices as tp
+    smtp = smtp_settings()
+    if not (settings.get("tracked_prices_mail") and smtp):
+        return 0
+    sender, password, _ = smtp
+    today = now.astimezone(settings["tz"]).date()
+    live = [w for w in watches if phase(w, today) == "on" and not w["paused"]]
+    try:
+        box = imaplib.IMAP4_SSL(os.environ.get("IMAP_HOST", "").strip() or "imap.gmail.com", 993, timeout=30)
+        box.login(sender, password)
+    except Exception as e:
+        print(f"! Couldn't open the mailbox for Track prices emails ({type(e).__name__}: {str(e)[:150]})")
+        return 0
+    read = 0
+    try:
+        box.select("INBOX")
+        since = (now - timedelta(days=3)).strftime("%d-%b-%Y")
+        _, found = box.search(None, "UNSEEN", "SINCE", since, "FROM", tp.GOOGLE_SENDERS[0])
+        for num in (found[0].split() if found and found[0] else [])[-25:]:
+            _, parts = box.fetch(num, "(BODY.PEEK[])")
+            raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
+            if not raw:
+                continue
+            box.store(num, "+FLAGS", "\\Seen")
+            msg = email.message_from_bytes(raw, policy=email.policy.default)
+            if not tp.from_google(msg, mail_is_genuine):
+                print("! A Track prices email failed Gmail's sender check; ignored")
+                continue
+            fares = tp.fares_in(tp.html_of(msg))
+            read += len(fares)
+            print(f"Track prices email: {len(fares)} fare(s) read")
+            for watch in live:
+                alert_tracked(watch, tp.steals(fares, watch, today), state, now)
+    except Exception as e:
+        traceback.print_exc()
+        print(f"! Track prices emails: {type(e).__name__}: {str(e)[:150]}")
+    finally:
+        with contextlib.suppress(Exception):
+            box.logout()
+    return read
+
+
+def alert_tracked(watch, found, state, now):
+    """One email per watch for new steals from Track prices emails. A trip is emailed again
+    only if it gets at least $10 cheaper."""
+    if not found:
+        return
+    sent = state.setdefault("tracked_alerts", {}).setdefault(watch["id"], {})
+    new = [f for f in found if f"{f['out']}|{f['back']}" not in sent
+           or f["price"] <= sent[f"{f['out']}|{f['back']}"] - 10]
+    if not new:
+        return
+    lines = [f"{money(f['price'])} round trip: {day_str(f['out'])} to {day_str(f['back'])}, "
+             f"{'/'.join(f['from'])} → {'/'.join(f['to'])}" for f in new[:8]]
+    subject = f"🚨 Steal: {watch['name']} from {money(new[0]['price'])} round trip"
+    text = "\n".join([f"Under your {money(watch['steal_round_trip'])} round-trip steal price, "
+                      "from Google Flights' own price tracking email:", ""] + lines)
+    html = (f"<p>Under your {money(watch['steal_round_trip'])} round-trip steal price, from Google "
+            "Flights' own price tracking email:</p><ul>" + "".join(f"<li>{escape(l)}</li>" for l in lines) + "</ul>")
+    if tell(subject, text, html, watch_recipients(watch) if watch.get("use_own_address") else None):
+        for f in new:
+            sent[f"{f['out']}|{f['back']}"] = f["price"]
+    sent_cut = now.astimezone(timezone.utc).date().isoformat()
+    for k in [k for k in sent if k.split("|")[0] <= sent_cut]:
+        del sent[k]
+
+
 def check_settings_mail(watches, state, now, settings):
     """Read new settings emails and apply them. -> ids of watches asked to send prices now"""
     able = [w for w in watches if w["email_settings"]]
@@ -2698,6 +2770,14 @@ def run(args, fetch, now):
     except ConfigError as e:
         return report_problem(f"hyperwatch.toml problem: {e}", args.dry_run)
 
+    if not args.dry_run:
+        check_tracked_mail(watches, state, now, settings)
+    if not settings.get("google_searches", True) and not args.dry_run:
+        print("Google searches are off (google_searches = false); only Track prices emails are read.")
+        write_health(state, 0, 0, now, watches, paused_until=now)
+        state["last_run"] = iso(now)
+        save_state(state)
+        return 0
     resume = settings["paused_until_utc"]
     if resume and now < resume and not args.dry_run:
         print(f"Paused until {local_str(resume, settings['tz'])}: no Google searches before then.")
