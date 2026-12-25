@@ -1,8 +1,9 @@
 """Ignav (ignav.com) as a fare source. Needs IGNAV_API_KEY (an email-verified account).
 Docs: ignav.com/docs and the OpenAPI spec at ignav.com/api/openapi.json.
 
-One sweep per watch: for each home airport, destination and trip length, one
+One sweep per watch: for the New York metro code, each destination and trip length, one
 "cheapest-dates" request covers up to 31 departure days (round trip, max stops applied).
+Those rows name no airport, so they count toward the priced share but never alert alone.
 Only date pairs at or under the steal price (plus the EWR margin) are then priced in
 detail with a "round-trip" request, which gives airline, airports and stops."""
 from __future__ import annotations
@@ -13,6 +14,7 @@ import urllib.request
 from datetime import date, timedelta
 
 BASE = "https://ignav.com/api"
+NYC = {"EWR", "JFK", "LGA"}
 
 
 def _post(path, body, key, opener=None):
@@ -41,7 +43,9 @@ def plan(watch, pairs):
     for out, back in pairs:
         stays.setdefault((back - out).days, set()).add(out)
     reqs = []
-    for origin in watch["origins"]:
+    # Ignav takes metro codes: all three New York airports in one request when the watch uses them
+    homes = ["NYC"] if set(watch["origins"]) <= NYC else watch["origins"]
+    for origin in homes:
         for dest in watch["destinations"]:
             for stay, outs in sorted(stays.items()):
                 for start, end in _ranges(outs):
@@ -72,7 +76,7 @@ def parse_cheapest(resp, origin, dest, stay):
             back = date.fromisoformat(row.get("return_date") or (out + timedelta(days=stay)).isoformat())
         except (KeyError, ValueError, TypeError):
             continue
-        fares.append({"price": price, "out": out, "back": back, "from": [origin], "to": [dest],
+        fares.append({"price": price, "out": out, "back": back, "from": [] if origin == "NYC" else [origin], "to": [dest],
                       "stops": None, "airline": None, "source": "ignav"})
     return fares
 
@@ -119,7 +123,7 @@ def sweep(watch, pairs, key=None, post=None, limit=None):
         except Exception as e:
             problems.append(f"{type(e).__name__}: {str(e)[:100]}")
     cap = (limit or watch.get("steal_round_trip") or 0) + watch.get("prefer_margin", 50)
-    detail = sorted({(f["from"][0], f["to"][0], f["out"], f["back"]) for f in fares if f["price"] <= cap})
+    detail = sorted({((f["from"] or ["NYC"])[0], f["to"][0], f["out"], f["back"]) for f in fares if f["price"] <= cap})
     for origin, dest, out, back in detail:
         body = {"origin": origin, "destination": dest, "departure_date": out.isoformat(),
                 "return_date": back.isoformat(), "adults": 1, "max_stops": watch["max_stops"], "market": "US"}
