@@ -10,6 +10,10 @@ timezone = "America/New_York"
 
 # This repo is public, so runs don't use your free GitHub minutes. 0 = no monthly limit.
 monthly_run_cap = 0
+# Dec 25 (Mark: "Take off Korea and Minnesota completely. And yes pause and restart"): no Google
+# searches at all until Monday morning, then Puerto Rico only, about once an hour, skiplag off.
+paused_until = "2026-12-28 08:00"
+check_every_minutes = 60
 # Dec 18: scaled back to ease Google's blocking (Mark said yes). Checks still run every 5 minutes,
 # but each check runs far fewer searches.
 workers = 3                 # searches at once (was 6)
@@ -86,6 +90,7 @@ max_hours = 12
 steal_round_trip = 160
 prefer_airport = "EWR"     # Mark, Dec 7: "prioritize EWR, only notify me if the other nyc airports are much better deals"
 prefer_margin = 50
+hidden_city = false        # Dec 25: skiplag off while Google is blocking
 under_60_day_low_percent = 0
 sudden_drop_percent = 0
 
@@ -105,6 +110,7 @@ max_hours = 12
 steal_round_trip = 160
 prefer_airport = "EWR"     # Mark, Dec 7: "prioritize EWR, only notify me if the other nyc airports are much better deals"
 prefer_margin = 50
+hidden_city = false        # Dec 25: skiplag off while Google is blocking
 under_60_day_low_percent = 0
 sudden_drop_percent = 0
 
@@ -123,42 +129,6 @@ max_hours = 12
 steal_round_trip = 160
 prefer_airport = "EWR"     # Mark, Dec 7: "prioritize EWR, only notify me if the other nyc airports are much better deals"
 prefer_margin = 50
+hidden_city = false        # Dec 25: skiplag off while Google is blocking
 under_60_day_low_percent = 0
 sudden_drop_percent = 0
-
-# Since Dec 15: Mark's Korea trip. Out Thu Jan 21, home Sun Jan 31 (10 nights), any NYC airport.
-# Its emails go to the address in the EMAIL_TO_KOREA secret once that secret exists; until then
-# they go to the usual EMAIL_TO. Whoever gets its emails can change these settings by replying
-# (email_settings): steal price, airlines, dates, airports, stops, pause. Those changes are kept
-# in state.json on the hyperwatch-data branch and win over what's written here.
-[[watch]]
-name = "NYC → Korea round trip"
-origins = ["EWR", "JFK", "LGA"]
-destinations = ["ICN", "GMP"]   # Seoul Incheon, Seoul Gimpo
-depart_between = ["2027-01-21", "2027-01-21"]
-return_between = ["2027-01-31", "2027-01-31"]
-nights = [10, 10]
-max_stops = 1
-max_hours = 30
-email_to_secret = "EMAIL_TO_KOREA"
-email_settings = true
-send_test = "Dec 16, test to the original address"   # change this text to send another [TEST] email
-test_to_own_address = true   # tests go to the EMAIL_TO_KOREA address (false = the original address)
-use_own_address = true       # since Dec 16 (Mark confirmed): live Korea emails go to EMAIL_TO_KOREA
-
-# Since Dec 16: Mark asked for a Minnesota watch with no set dates. Defaults picked for him:
-# Minneapolis–St. Paul (MSP), any NYC airport, any day out over the next two months,
-# trips of 2 to 7 nights, up to 1 stop. No steal price yet. Its emails go to EMAIL_TO, and
-# whoever gets them can change any of this by replying (email_settings).
-[[watch]]
-name = "NYC → Minnesota"
-origins = ["EWR", "JFK", "LGA"]
-destinations = ["MSP"]   # Minneapolis–St. Paul
-depart_between = ["2026-12-18", "2027-02-15"]
-return_between = ["2026-12-20", "2027-02-22"]
-nights = [2, 7]
-max_stops = 1
-max_hours = 10
-out_every_minutes = 120   # Dec 18: scaled back to ease Google blocking (Mark said yes)
-back_every_minutes = 360
-email_settings = true

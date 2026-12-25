@@ -562,6 +562,38 @@ def main():
     again = {(d, day) for d, day, k in boxs.google.calls if k == "sweep"}
     check("they come back round once their wait is over", first & again, (first, again))
 
+    # 6j. Dec 25: a planned pause runs no searches, and the health file doesn't call it a block
+    paused = CONFIG.replace("[settings]", '[settings]\npaused_until = "2026-11-17 08:00"\ncheck_every_minutes = 60', 1)
+    boxq = Sandbox(CONFIG)
+    boxq.google.fail_all = True
+    for i in range(0, 20):
+        boxq.run(at(11, 16, 0) + timedelta(minutes=5 * i))
+    hl = _json.loads(hw.HEALTH_PATH.read_text())
+    check("(set-up: a block is showing before the pause)", hl["major_block"] is True, hl)
+    (boxq.dir / "hyperwatch.toml").write_text(paused, encoding="utf-8")
+    boxq.google.calls.clear(); boxq.google.rt_calls.clear(); boxq.google.skiplag_calls.clear()
+    code, sent = boxq.run(at(11, 16, 12))
+    hl = _json.loads(hw.HEALTH_PATH.read_text())
+    check("while paused it runs no Google searches", not boxq.google.calls and not boxq.google.rt_calls
+          and not boxq.google.skiplag_calls, boxq.google.calls[:3])
+    check("and the health file says paused, not a major block",
+          hl["paused"] is True and hl["major_block"] is False and not hl["major_block_since"]
+          and hl["last_block_ended"], hl)
+    st = _json.loads(hw.STATE_PATH.read_text())
+    check("and the loop is told to stop until the pause ends", st.get("paused_until"), st.get("paused_until"))
+    boxq.google.fail_all = False
+    code, sent = boxq.run(at(11, 17, 13, 5))   # 8:05 AM New York, the morning it ends
+    first = len(boxq.google.calls)
+    st = _json.loads(hw.STATE_PATH.read_text())
+    check("the first check after the pause ends searches again", first > 0 and not st.get("paused_until"), first)
+    boxq.google.calls.clear()
+    for m in (10, 15, 30, 55):
+        boxq.run(at(11, 17, 13, 5) + timedelta(minutes=m))
+    check("then it searches at most once an hour, however often it wakes", not boxq.google.calls,
+          boxq.google.calls[:3])
+    boxq.run(at(11, 17, 14, 6))
+    check("and searches again an hour later", boxq.google.calls, len(boxq.google.calls))
+
     # 7. Under that day's own 60-day low (a pricey holiday day, nowhere near the $75 mark)
     box2 = Sandbox()
     box2.google.default_out, box2.google.history = 420, (380, 700)

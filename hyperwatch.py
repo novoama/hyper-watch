@@ -74,6 +74,8 @@ SETTINGS_DEFAULTS = {
     "hidden_every_minutes": 180,   # each travel day's skiplag search at most this often (it slows down by itself)
     "hidden_max_per_run": 6,       # skiplag searches per check, across all watches together
     "hidden_budget_seconds": 12,
+    "paused_until": "",        # "2026-12-28 08:00" (your time): no Google searches at all before then
+    "check_every_minutes": 0,  # search at most this often, however often the workflow wakes (0 = every check)
 }
 WATCH_DEFAULTS = {
     "nights": [2, 10],
@@ -223,10 +225,19 @@ def load_config(path=None, overrides=None, strict=False):
                 "retry_after_minutes"):
         if not (_num(settings[key]) and settings[key] >= 0):
             raise ConfigError(f"[settings] {key} should be a number, 0 or more")
+    if not (_num(settings["check_every_minutes"]) and settings["check_every_minutes"] >= 0):
+        raise ConfigError("[settings] check_every_minutes should be a number, 0 or more")
     try:
         settings["tz"] = ZoneInfo(str(settings["timezone"]))
     except Exception:
         raise ConfigError(f'[settings] timezone "{settings["timezone"]}" isn\'t one I know') from None
+    settings["paused_until_utc"] = None
+    if str(settings["paused_until"]).strip():
+        try:
+            local = datetime.strptime(str(settings["paused_until"]).strip(), "%Y-%m-%d %H:%M")
+        except ValueError:
+            raise ConfigError('[settings] paused_until should look like "2026-12-28 08:00"') from None
+        settings["paused_until_utc"] = local.replace(tzinfo=settings["tz"]).astimezone(timezone.utc)
 
     watches = []
     for n, w in enumerate(raw.get("watch", []), 1):
@@ -2579,7 +2590,7 @@ MAJOR_BLOCK_SHARE = 0.5    # ... fewer than half the searches came back with pri
 MAJOR_BLOCK_MIN_HOURS = 1  # after a restart, an hour of checks is enough to call it
 
 
-def write_health(state, ok, tried, now, watches):
+def write_health(state, ok, tried, now, watches, paused_until=None):
     """health.json on the hyperwatch-data branch: is Google letting the watch see prices?
     major_block is true when, over the last 3 hours of checks, fewer than half the searches
     came back priced. Mark asked to hear about that in his chat, never by email."""
@@ -2592,7 +2603,12 @@ def write_health(state, ok, tried, now, watches):
     share = priced / searches if searches else None
     span = (now - parse_iso(log[0]["at"])).total_seconds() / 3600 if log else 0
     major = bool(share is not None and share < MAJOR_BLOCK_SHARE and span >= MAJOR_BLOCK_MIN_HOURS - 0.1)
+    if paused_until:  # a planned pause is not a block, and the block log starts fresh after it
+        log, state["health_log"], major, share, searches, priced, span = [], [], False, None, 0, 0, 0
     block = state.setdefault("major_block", {})
+    if paused_until and block.get("since"):
+        block["ended"] = iso(now)
+        block.pop("since", None)
     if major and not block.get("since"):
         block["since"] = iso(parse_iso(log[0]["at"]) or now)
     elif not major and share is not None and share >= MAJOR_BLOCK_SHARE:
@@ -2609,6 +2625,8 @@ def write_health(state, ok, tried, now, watches):
         "this_check": {"searches": tried, "priced": ok},
         "last_3_hours": {"checks": len(log), "hours_of_checks": round(span, 2), "searches": searches,
                          "priced": priced, "priced_share": round(share, 3) if share is not None else None},
+        "paused": bool(paused_until),
+        "paused_until": iso(paused_until) if paused_until else None,
         "major_block": major,
         "major_block_since": block.get("since"),
         "last_block_ended": block.get("ended"),
@@ -2679,6 +2697,28 @@ def run(args, fetch, now):
         settings, watches = load_config(overrides=state.get("by_email"))
     except ConfigError as e:
         return report_problem(f"hyperwatch.toml problem: {e}", args.dry_run)
+
+    resume = settings["paused_until_utc"]
+    if resume and now < resume and not args.dry_run:
+        print(f"Paused until {local_str(resume, settings['tz'])}: no Google searches before then.")
+        state["sleeping_until"] = iso(resume)
+        state["paused_until"] = iso(resume)
+        write_health(state, 0, 0, now, watches, paused_until=resume)
+        state["last_run"] = iso(now)
+        save_state(state)
+        return 0
+    state.pop("paused_until", None)
+    every = settings["check_every_minutes"]
+    last = parse_iso(state.get("last_search_at"))
+    if every and last and now < last + timedelta(minutes=every) and not args.dry_run and not args.summary_now:
+        nxt = last + timedelta(minutes=every)
+        print(f"Next search at {local_str(nxt, settings['tz'])} (one check every {every:g} minutes).")
+        state["sleeping_until"] = iso(nxt)
+        write_health(state, 0, 0, now, watches)
+        save_state(state)
+        return 0
+    state.pop("sleeping_until", None)
+    state["last_search_at"] = iso(now)
 
     ok = tried = 0
     all_over = True

@@ -124,6 +124,11 @@ jobs:
             if [ "$(state_says "bool(s.get('finished'))")" = "True" ]; then
               echo "The watch is over, so no more checks."; echo "finished=true" >> "$GITHUB_OUTPUT"; break
             fi
+            if [ "$(state_says "bool(s.get('paused_until'))")" = "True" ]; then
+              # Planned pause (paused_until in hyperwatch.toml): stop looping. The 5-minute schedule
+              # wakes it now and then, and the first wake after the pause ends starts the loop again.
+              echo "Paused, so no more checks this run."; echo "finished=true" >> "$GITHUB_OUTPUT"; break
+            fi
             [ "$i" = "$checks" ] && break
             # Wait out the rest of the 5 minutes, even after a bad check, so the pace never speeds up.
             wait=$(( 300 - ($(date +%s) - started) ))
