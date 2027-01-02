@@ -1,0 +1,38 @@
+{
+ "updated": "2027-01-02T16:05:15Z",
+ "this_check": {
+  "searches": 0,
+  "priced": 0
+ },
+ "last_3_hours": {
+  "checks": 2,
+  "hours_of_checks": 2.02,
+  "searches": 42,
+  "priced": 0,
+  "priced_share": 0.0
+ },
+ "paused": false,
+ "paused_until": null,
+ "major_block": true,
+ "major_block_since": "2027-01-02T07:50:02Z",
+ "last_block_ended": "2027-01-02T09:47:55Z",
+ "rule": "major_block = fewer than half of searches priced over the last 3 hours of checks (judged once at least 1 hour of checks is logged)",
+ "watches": {
+  "NYC \u2192 Puerto Rico, December": {
+   "last_priced": "2026-11-18T07:52:15Z",
+   "paused": false
+  },
+  "NYC \u2192 Puerto Rico, December weekends": {
+   "last_priced": "2026-12-30T04:48:49Z",
+   "paused": false
+  },
+  "NYC \u2192 Puerto Rico, early January weekends": {
+   "last_priced": "2027-01-02T08:50:15Z",
+   "paused": false
+  },
+  "NYC \u2192 Puerto Rico, late January and February weekends": {
+   "last_priced": "2027-01-02T08:50:15Z",
+   "paused": false
+  }
+ }
+}
